@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iconize"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 description = "Give any Linux app its own icon, everywhere: dock, launcher and search."
 readme = "README.md"
 requires-python = ">=3.10"

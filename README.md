@@ -1,18 +1,25 @@
 # Iconize
 
-Отдельное приложение для смены иконок приложений в Linux. Вынесено из раздела App icons в Shima, но работает само по себе, без Shima и без quickshell.
+> **Бета-версия v1.0.** Пока работает только на Arch Linux.
+
+Iconize — отдельное приложение для смены иконок приложений. Оно выросло из раздела App icons в Shima, но работает само по себе: без Shima и без quickshell.
 
 ## Как это работает
 
-Оверрайд хранится в своём конфиге `~/.config/iconize/config.json` и зеркалится в теневой `.desktop` в `~/.local/share/applications/`. Пользовательская запись перекрывает системную для всех: док, лаунчер, поиск. Масштаб 0.5-2.0 рендерится в PNG 1024x1024 на прозрачном холсте. `.icns` тоже конвертируется в PNG.
+Замена иконки хранится в конфиге приложения `~/.config/iconize/config.json` и дублируется в пользовательский файл `.desktop` в `~/.local/share/applications/`. Такой файл перекрывает системный, поэтому новая иконка видна везде: в доке, лаунчере и поиске.
+
+Масштаб 0.5–2.0 рендерится в PNG 1024×1024 на прозрачном холсте. Файлы `.icns` тоже конвертируются в PNG.
 
 ## Установка
 
+Только Arch Linux:
+
 ```bash
+sudo pacman -S python python-pillow gtk4 libadwaita
 pip install -e .
 ```
 
-Нужны Python 3.10+, Pillow, GTK4 и libadwaita.
+Готовую сборку AppImage можно скачать в разделе Releases. Она пока рассчитана на Arch Linux и использует системные Python, GTK4, libadwaita и Pillow.
 
 ## Использование
 
@@ -28,13 +35,4 @@ iconize import-shima
 
 ## Импорт из Shima
 
-Кнопка в шапке или команда `import-shima` переносит `appIconOverrides` и `appIconSizes` из `~/.config/ryoku/shell.json` в конфиг этого приложения и сразу применяет их.
-
-## Публикация на GitHub
-
-Репозиторий локально готов. Для публикации нужен логин в GitHub:
-
-```bash
-gh auth login
-gh repo create iconize --public --source=. --push
-```
+Кнопка в шапке окна или команда `import-shima` переносит `appIconOverrides` и `appIconSizes` из `~/.config/ryoku/shell.json` в конфиг Iconize и сразу применяет их.
