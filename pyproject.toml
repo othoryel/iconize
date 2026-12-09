@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iconize"
+version = "0.1.0"
+description = "Give any Linux app its own icon, everywhere: dock, launcher and search."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["Pillow>=10"]
+
+[project.scripts]
+iconize = "iconize.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["iconize*"]

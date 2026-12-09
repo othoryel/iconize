@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Iconize
+Comment=Give any app its own icon
+Exec=iconize
+Icon=image-x-generic
+Terminal=false
+Type=Application
+Categories=Utility;Settings;
+StartupWMClass=iconize
