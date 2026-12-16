@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iconize"
-version = "1.0.0-beta.1"
-description = "Give any Linux app its own icon, everywhere: dock, launcher and search."
+version = "1.0.0-beta.2"
+description = "Customize Linux desktop icons and Ryoku Iris tray icons."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

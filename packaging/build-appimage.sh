@@ -19,10 +19,13 @@ cp "$ROOT/data/iconize.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/iconiz
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
-export PYTHONPATH="$HERE/usr/lib/iconize${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m iconize "$@"
+exec python3 -c 'import sys; sys.path[0] = sys.argv.pop(1); from iconize.cli import main; sys.exit(main())' "$HERE/usr/lib/iconize" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$ROOT/.build/tools/appimagetool-x86_64.AppImage" "$APPDIR" "$OUTPUT"
+args=()
+if [[ -n "${APPIMAGE_RUNTIME:-}" ]]; then
+    args+=(--runtime-file "$APPIMAGE_RUNTIME")
+fi
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$ROOT/.build/tools/appimagetool-x86_64.AppImage" "${args[@]}" "$APPDIR" "$OUTPUT"
 ls -lh "$OUTPUT"
