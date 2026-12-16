@@ -1,6 +1,6 @@
-<img src="data/iconize.png" width="112" height="112" alt="Iconize Violet">
-
 # Iconize
+
+<img src="data/iconize.png" width="112" height="112" alt="Iconize Violet">
 
 Iconize меняет иконки приложений в Linux. Для дока и трея можно выбрать разные изображения и настроить их размер от 50 до 300 %.
 
