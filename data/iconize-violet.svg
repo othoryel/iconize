@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="name">
+  <title id="name">Iconize Violet</title>
+  <defs>
+    <linearGradient id="wing" x2="0" y2="1">
+      <stop stop-color="#D9B8FF"/>
+      <stop offset=".52" stop-color="#B568F8"/>
+      <stop offset="1" stop-color="#962DFF"/>
+    </linearGradient>
+    <linearGradient id="base" x2=".7" y2="1">
+      <stop stop-color="#8C42FF"/>
+      <stop offset="1" stop-color="#5B19DA"/>
+    </linearGradient>
+    <linearGradient id="fold" x2=".78" y2="1">
+      <stop stop-color="#6827EA"/>
+      <stop offset="1" stop-color="#410BA7"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#wing)" d="M80 114Q512 342 944 114Q860 237 752 358L556 380L512 564L468 380L272 358Q164 237 80 114Z"/>
+  <path fill="url(#base)" d="M208 398L439 424L512 634L585 424L816 398Q753 619 721 875Q717 910 681 910H343Q307 910 303 875Q271 619 208 398Z"/>
+  <path fill="url(#fold)" d="M786.4375 510.6875Q744.25 683 721 875Q717 910 681 910H343Q325 910 315 901.25Z"/>
+</svg>
