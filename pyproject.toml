@@ -16,3 +16,6 @@ iconize = "iconize.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["iconize*"]
+
+[tool.setuptools.package-data]
+iconize = ["effects/*"]

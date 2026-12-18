@@ -257,7 +257,10 @@ def _publish(path, content, mode=0o644):
     return True
 
 
-def save_config(config):
+def save_config(config, *, history=True):
+    if history:
+        from . import library
+        library.record(load_config(), config)
     _publish(config_path(), (json.dumps(config, indent=2, ensure_ascii=False) + chr(10)).encode(), 0o600)
 
 
@@ -269,7 +272,7 @@ def _is_render(path):
     return path.suffix.lower() == '.png' and path.parent.resolve() == icons_dir().resolve()
 
 
-def icon_frame(src):
+def icon_frame(src, *, crop_render=True):
     """Decode the same unscaled artwork for both the editor and the renderer."""
     from PIL import Image
     path = Path(src).expanduser()
@@ -286,7 +289,7 @@ def icon_frame(src):
     with Image.open(src) as im:
         frame = im.convert('RGBA')
     # Legacy Iconize PNGs already include our transparent canvas.
-    if _is_render(path):
+    if crop_render and _is_render(path):
         bbox = frame.getchannel('A').getbbox()
         if bbox:
             frame = frame.crop(bbox)
@@ -542,7 +545,10 @@ def sync(config=None):
 
 
 def tray_settings(config):
-    return config.setdefault('trayIcons', {'overrides': {}, 'sources': {}, 'scales': {}})
+    settings = config.setdefault('trayIcons', {})
+    for key in ('overrides', 'sources', 'scales'):
+        settings.setdefault(key, {})
+    return settings
 
 
 def set_tray(app_id, icon_value, scale, aliases):
@@ -628,7 +634,9 @@ def reset_override(app_id):
 
 
 def reset_all():
-    config = {'overrides': {}, 'scales': {}, 'sources': {}}
+    config = load_config()
+    for key in ('overrides', 'scales', 'sources', 'trayIcons', 'tray'):
+        config[key] = {}
     save_config(config)
     sync(config)
 

@@ -1,0 +1,3 @@
+module IconizePalette
+singleton Palette 1.0 Palette.qml
+Colorize 1.0 Colorize.qml
