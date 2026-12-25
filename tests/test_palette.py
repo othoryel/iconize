@@ -11,6 +11,16 @@ from iconize import core, palette, tray
 
 
 class PaletteTest(unittest.TestCase):
+    def setUp(self):
+        # Never let a test regenerate from this machine's live Ryoku
+        # store/pristine tree; tests that need a store set it explicitly.
+        env = patch.dict(os.environ, {
+            'ICONIZE_RYOKU_STORE_QML': '/nonexistent-iconize-store',
+            'ICONIZE_RYOKU_BASE': '/nonexistent-iconize-base',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_from_luminance_with_alpha(self):
         image = Image.new('RGBA', (4, 1))
         image.putdata([(0, 0, 0, 64), (255, 255, 255, 255), (255, 0, 0, 120), (0, 255, 0, 0)])
@@ -193,6 +203,53 @@ class PaletteTest(unittest.TestCase):
                 palette.apply({'dock': True, 'tray': True})
             self.assertEqual(iris.read_text(), dock.read_text())
             self.assertFalse(core.config_path().exists())
+
+    def test_heal_restores_palette_module_to_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'XDG_CONFIG_HOME': tmp}):
+            dock = palette.root() / palette.DOCK
+            dock.parent.mkdir(parents=True)
+            dock.write_text('import QtQuick\n' + palette.IMPORT + 'Item {}\n')
+            self.assertTrue(palette.heal())
+            overlay_module = Path(tmp) / 'ryoku/user_edits/quickshell/IconizePalette'
+            for name in ('palette.frag.qsb', 'Palette.qml', 'Colorize.qml', 'qmldir'):
+                self.assertTrue((overlay_module / name).is_file(), name)
+                self.assertTrue((palette.root() / 'IconizePalette' / name).is_file(), name)
+            self.assertFalse(palette.heal())
+
+    def test_tray_palette_generates_overlay_from_store_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'
+            store = Path(tmp) / 'store'
+            source = store / 'inir/modules/iris/components/IrisTrayIcon.qml'
+            source.parent.mkdir(parents=True)
+            source.write_text('import QtQuick\nIconImage {\n' + palette.OLD_EFFECT + '\n}')
+            with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config),
+                                         'ICONIZE_RYOKU_STORE_QML': str(store)}):
+                self.assertTrue(palette.apply(dict(tray=True)))
+                live = palette.root() / palette.TRAY
+                overlay = config / 'ryoku/user_edits/quickshell' / palette.TRAY
+                self.assertIn(palette.IMPORT, live.read_text())
+                self.assertEqual(live.read_text(), overlay.read_text())
+                self.assertFalse(palette.apply(dict(tray=True)))
+
+    def test_tray_palette_regenerates_from_updated_store_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'
+            store = Path(tmp) / 'store'
+            source = store / 'inir/modules/iris/components/IrisTrayIcon.qml'
+            source.parent.mkdir(parents=True)
+            source.write_text('import QtQuick\nIconImage {\n' + palette.OLD_EFFECT + '\n}')
+            with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config),
+                                         'ICONIZE_RYOKU_STORE_QML': str(store)}):
+                self.assertTrue(palette.apply(dict(tray=True)))
+                source.write_text('import QtQuick\n// upstream v2\nIconImage {\n' + palette.OLD_EFFECT + '\n}')
+                self.assertTrue(palette.heal())
+                live = palette.root() / palette.TRAY
+                overlay = config / 'ryoku/user_edits/quickshell' / palette.TRAY
+                self.assertIn('// upstream v2', live.read_text())
+                self.assertEqual(live.read_text(), overlay.read_text())
+                self.assertEqual(live.read_text().count(palette.IMPORT), 1)
+                self.assertFalse(palette.heal())
 
 
 class LiveTrayTest(unittest.TestCase):

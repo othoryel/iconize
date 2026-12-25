@@ -6,4 +6,4 @@ Icon=iconize
 Terminal=false
 Type=Application
 Categories=Utility;
-StartupWMClass=iconize
+StartupWMClass=io.github.othori.iconize

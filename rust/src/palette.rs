@@ -1,0 +1,2172 @@
+//! Non-destructive final-pass colour mapping for Ryoku's tray and dock.
+//!
+//! Ported from `iconize/palette.py`. The palette lives in the `palette`
+//! section of `config.json`: `colors` (two to five `#RRGGBB` strings) plus
+//! the `dock`, `tray`, `panel`, `discrete` and `wallpaper` switches, each
+//! on only for a literal JSON `true`. Unlike the Python original, colours
+//! are validated one by one: a single broken swatch is dropped instead of
+//! resetting the whole palette to black-and-white, and the other settings
+//! survive.
+//!
+//! The QML effect module is published as `IconizePalette/{palette.frag.qsb,
+//! Palette.qml, Colorize.qml, qmldir}` in both the live quickshell tree and
+//! the Ryoku `user_edits` overlay, but only when a patched surface, a legacy
+//! import or an already present module needs it. Patched surface files are
+//! regenerated from the freshest store/pristine source, so shell updates are
+//! picked up by `heal`. Manual overlay edits without an Iconize marker are
+//! never overwritten, a missing target never blocks the others, and every
+//! write goes through the atomic [`crate::config::publish`]. Overlay plans
+//! carry raw bytes so the binary shader travels with the text files.
+
+use crate::config::{publish, BoxError, Config};
+use crate::core::{load_config, Paths};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TRAY: &str = "inir/modules/iris/components/IrisTrayIcon.qml";
+const PANEL: &str = "inir/modules/iris/components/IrisBubbleFace.qml";
+const PREVIEW: &str = "inir/modules/iris/preview/IrisGroupPreview.qml";
+const DOCK: &str = "shell/modules/bar/barstyles/python/dock/Dock.qml";
+const SHIMA: &str = "inir/modules/iris/dock/IrisDock.qml";
+const SHIMA_SURFACE: &str = "inir/modules/iris/dock/IrisDockSurface.qml";
+const TRAY_STRIP: &str = "inir/modules/iris/components/IrisTrayStrip.qml";
+const TRAY_SCENE: &str = "inir/modules/iris/preview/scenes/TrayScene.qml";
+const DOCK_SCENE: &str = "inir/modules/iris/preview/scenes/DockScene.qml";
+const NATIVE_DOCK: &str = "shell/modules/dock/DockItem.qml";
+const TRAY_SERVICE: &str = "shell/services/Tray.qml";
+
+/// Image delegates in Ryoku's built-in styles. Match the app image, leaving
+/// attention dots, hover plates, window captures and menu actions alone.
+const TRAY_IMAGES: &[(&str, &str)] = &[
+    (
+        "shell/modules/bar/framebars/widgets/RailTray.qml",
+        "source: root.itemSource(cell.modelData)",
+    ),
+    (
+        "shell/subshells/kairos/qml/components/TrayFlyout.qml",
+        "source: flyout.iconSource(trayIcon.modelData)",
+    ),
+    (
+        "shell/subshells/orpheus/qml/modules/Tray.qml",
+        "source: trayItem.modelData.iconPath",
+    ),
+    (
+        "shell/subshells/orpheus/qml/cards/TrayCard.qml",
+        "source: overflowRow.source",
+    ),
+];
+const DOCK_IMAGES: &[(&str, &str)] = &[
+    (
+        "shell/modules/dock/DockBand.qml",
+        "sourceSize.width: Math.round(band.iconSize * 1.3)",
+    ),
+    (
+        "shell/modules/bar/popouts/DockPreviewPopout.qml",
+        "source: root.appIcon",
+    ),
+];
+
+/// Every file a target patches, primary first.
+const SURFACES: &[(&str, &[&str])] = &[
+    (
+        "dock",
+        &[
+            SHIMA,
+            NATIVE_DOCK,
+            DOCK,
+            "shell/modules/dock/DockBand.qml",
+            "shell/modules/bar/popouts/DockPreviewPopout.qml",
+        ],
+    ),
+    (
+        "tray",
+        &[
+            TRAY,
+            "shell/modules/bar/framebars/widgets/RailTray.qml",
+            "shell/subshells/kairos/qml/components/TrayFlyout.qml",
+            "shell/subshells/orpheus/qml/modules/Tray.qml",
+            "shell/subshells/orpheus/qml/cards/TrayCard.qml",
+        ],
+    ),
+    ("panel", &[PANEL]),
+];
+
+/// Target key, label and primary file, in display order.
+const TARGET_DEFS: &[(&str, &str, &str)] = &[
+    ("dock", "Док", DOCK),
+    ("tray", "Трей", TRAY),
+    ("panel", "Виджеты панели", PANEL),
+];
+
+const SWITCHES: &[&str] = &["dock", "tray", "panel", "discrete", "wallpaper"];
+const DEFAULT_COLORS: &[&str] = &["#000000", "#FFFFFF"];
+
+/// Built-in palette presets: display name and colours, matching
+/// `PRESETS` in `iconize/palette.py` (used by the Python dialog).
+pub const PRESETS: &[(&str, &[&str])] = &[
+    ("Чёрно-белая", &["#000000", "#FFFFFF"]),
+    ("Графит", &["#25262B", "#A8AFBB", "#F6F7FA"]),
+    ("Сумерки", &["#221E46", "#8A75DB", "#FFD3BD"]),
+    ("Океан", &["#0A2444", "#058F9F", "#A5F1DD", "#F4FFFD"]),
+];
+
+const IMPORT: &str = "import IconizePalette as Iconize\n";
+const IRIS_IMPORT: &str = "import shell.services as IconizeTray // Iconize iris tray\n";
+const BRIDGE: &str = "// Iconize: local caller of a patched store type\n";
+const MODULE_MARKER: &str = "# Generated by Iconize from the Ryoku store";
+const DOCK_LAYER: &str = "layer.enabled: Iconize.Palette.dockEnabled";
+const DOCK_EFFECT: &str = "layer.effect: Iconize.Colorize {}";
+const OLD_EFFECT: &str = "    layer.enabled: IrisStyle.light && root.template\n    layer.effect: MultiEffect { brightness: -1 }";
+const V1_EFFECT: &str = "    layer.enabled: Iconize.Palette.trayEnabled || (IrisStyle.light && root.template)\n    layer.effect: Iconize.Palette.trayEnabled ? iconizeEffect : templateEffect\n    Component { id: iconizeEffect; Iconize.Colorize {} }\n    Component { id: templateEffect; MultiEffect { brightness: -1 } }";
+
+// Render the source and the layer at the same resolution. The shader resolves
+// each output pixel from 4 x 4 samples after (not before) palette mapping.
+const LAYER_SIZE: &str = "Qt.size(Math.ceil(width * 4 * Screen.devicePixelRatio), Math.ceil(height * 4 * Screen.devicePixelRatio))";
+
+fn new_effect() -> String {
+    format!(
+        "    layer.smooth: true\n    layer.textureSize: Iconize.Palette.trayEnabled ? {LAYER_SIZE} : Qt.size(0, 0)\n    backer.sourceSize: Iconize.Palette.trayEnabled ? root.layer.textureSize : Qt.size(root.actualSize, root.actualSize)\n{V1_EFFECT}"
+    )
+}
+
+const PALETTE_QML: &str = include_str!("../../iconize/effects/Palette.qml");
+const COLORIZE_QML: &str = include_str!("../../iconize/effects/Colorize.qml");
+const MODULE_QMLDIR: &str = include_str!("../../iconize/effects/qmldir");
+const PALETTE_QSB: &[u8] = include_bytes!("../../iconize/effects/palette.frag.qsb");
+
+/// One palette target: its config key, display label and primary live file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteTarget {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub path: PathBuf,
+}
+
+/// Filesystem roots the palette integration works with.
+#[derive(Clone, Debug)]
+struct Roots {
+    cache_home: PathBuf,
+    live: PathBuf,
+    overlay: PathBuf,
+    store: PathBuf,
+    pristine: PathBuf,
+}
+
+fn expand_user(value: &str) -> PathBuf {
+    if value == "~" {
+        home_dir()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(value)
+    }
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn xdg_dir(env_name: &str, fallback: &[&str]) -> PathBuf {
+    let value = env::var(env_name).unwrap_or_default();
+    let value = value.trim();
+    if !value.is_empty() {
+        return expand_user(value);
+    }
+    let mut path = home_dir();
+    for part in fallback {
+        path.push(part);
+    }
+    path
+}
+
+fn store_root() -> PathBuf {
+    let override_dir = env::var("ICONIZE_RYOKU_STORE_QML").unwrap_or_default();
+    let override_dir = override_dir.trim();
+    if !override_dir.is_empty() {
+        return expand_user(override_dir);
+    }
+    let base = env::var("ICONIZE_RYOKU_BASE").unwrap_or_default();
+    let base = base.trim();
+    if !base.is_empty() {
+        return expand_user(base).join("store/qml");
+    }
+    xdg_dir("XDG_STATE_HOME", &[".local", "state"]).join("ryoku/store/qml")
+}
+
+fn pristine_root() -> PathBuf {
+    let base = env::var("ICONIZE_RYOKU_BASE").unwrap_or_default();
+    let base = base.trim();
+    if !base.is_empty() {
+        expand_user(base).join("quickshell")
+    } else {
+        PathBuf::from("/usr/share/ryoku/config/quickshell")
+    }
+}
+
+impl Roots {
+    fn from_config_home(config_home: PathBuf, cache_home: PathBuf) -> Self {
+        Roots {
+            live: config_home.join("quickshell"),
+            overlay: config_home.join("ryoku/user_edits/quickshell"),
+            store: store_root(),
+            pristine: pristine_root(),
+            cache_home,
+        }
+    }
+
+    fn from_paths(paths: &Paths) -> Self {
+        // `paths.config` is `<config-home>/iconize/config.json` and
+        // `paths.cache` is `<cache-home>/iconize/downloads`.
+        let config_home = paths
+            .config
+            .ancestors()
+            .nth(2)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| xdg_dir("XDG_CONFIG_HOME", &[".config"]));
+        let cache_home = paths
+            .cache
+            .ancestors()
+            .nth(2)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| xdg_dir("XDG_CACHE_HOME", &[".cache"]));
+        Roots::from_config_home(config_home, cache_home)
+    }
+
+    /// Fresh store/pristine sources first, then the live and overlay copies.
+    fn source_candidates(&self, rel: &str) -> [PathBuf; 4] {
+        [
+            self.store.join(rel),
+            self.pristine.join(rel),
+            self.live.join(rel),
+            self.overlay.join(rel),
+        ]
+    }
+
+    fn source_text(&self, rel: &str) -> Option<String> {
+        self.source_candidates(rel)
+            .iter()
+            .find(|path| path.is_file())
+            .and_then(|path| fs::read_to_string(path).ok())
+    }
+
+    fn source_exists(&self, rel: &str) -> bool {
+        self.source_candidates(rel)
+            .iter()
+            .any(|path| path.is_file())
+    }
+
+    fn read(&self, path: &Path) -> String {
+        fs::read_to_string(path).unwrap_or_default()
+    }
+}
+
+/// The palette targets with their primary live paths.
+pub fn targets(paths: &Paths) -> Vec<PaletteTarget> {
+    let roots = Roots::from_paths(paths);
+    TARGET_DEFS
+        .iter()
+        .map(|(key, label, primary)| PaletteTarget {
+            key,
+            label,
+            path: roots.live.join(primary),
+        })
+        .collect()
+}
+
+fn palette_section(config: &Config) -> Option<&Map<String, Value>> {
+    config.value("palette").and_then(Value::as_object)
+}
+
+/// The palette switches. Each is on only for a literal JSON `true`;
+/// anything else (a string, a number, a missing key) means off.
+pub fn settings(config: &Config) -> BTreeMap<String, bool> {
+    let section = palette_section(config);
+    SWITCHES
+        .iter()
+        .map(|key| {
+            (
+                (*key).to_owned(),
+                section.and_then(|map| map.get(*key)) == Some(&Value::Bool(true)),
+            )
+        })
+        .collect()
+}
+
+fn is_hex_color(text: &str) -> bool {
+    text.len() == 7 && text.starts_with('#') && text[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// The manual palette colours, validated one by one.
+///
+/// Broken entries are dropped and the valid ones kept (at most five); a
+/// lone survivor is padded with a contrasting default so the shader always
+/// gets two to five stops. Only a palette with no valid colour at all falls
+/// back to black-and-white.
+pub fn colors(config: &Config) -> Vec<String> {
+    let mut valid: Vec<String> = Vec::new();
+    if let Some(items) = palette_section(config)
+        .and_then(|map| map.get("colors"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                if is_hex_color(text) && valid.len() < 5 {
+                    valid.push(text.to_owned());
+                }
+            }
+        }
+    }
+    match valid.len() {
+        0 => DEFAULT_COLORS.iter().map(|c| (*c).to_owned()).collect(),
+        1 => {
+            let pad = if valid[0].eq_ignore_ascii_case("#FFFFFF") {
+                "#000000"
+            } else {
+                "#FFFFFF"
+            };
+            valid.push(pad.to_owned());
+            valid
+        }
+        _ => valid,
+    }
+}
+
+/// Set one palette switch in the config, normalising the section on the
+/// way: colours are revalidated per swatch, switches become real booleans,
+/// and unknown fields are preserved. Saving and installing are the
+/// caller's job.
+pub fn set_setting(config: &mut Config, key: &str, enabled: bool) -> Result<(), BoxError> {
+    if !SWITCHES.contains(&key) {
+        return Err(format!("Неизвестная настройка палитры: {key}").into());
+    }
+    let mut flags = settings(config);
+    flags.insert(key.to_owned(), enabled);
+    let colors = colors(config);
+    let section = config.section_mut("palette");
+    section.insert(
+        "colors".to_owned(),
+        Value::Array(colors.into_iter().map(Value::String).collect()),
+    );
+    for (name, value) in flags {
+        section.insert(name, Value::Bool(value));
+    }
+    Ok(())
+}
+
+/// A complete palette snapshot for the dialog: manual colours, the
+/// `discrete` and `wallpaper` modes, and the `dock`/`tray`/`panel`
+/// target switches. This is the unit [`apply`] saves atomically (one
+/// config publish), so the dialog never persists half of an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteState {
+    /// Two to five `#RRGGBB` colours. [`apply`] validates and
+    /// normalises them to upper case; anything else is an error.
+    pub colors: Vec<String>,
+    pub discrete: bool,
+    pub wallpaper: bool,
+    pub dock: bool,
+    pub tray: bool,
+    pub panel: bool,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            colors: DEFAULT_COLORS.iter().map(|c| (*c).to_owned()).collect(),
+            discrete: false,
+            wallpaper: false,
+            dock: false,
+            tray: false,
+            panel: false,
+        }
+    }
+}
+
+impl PaletteState {
+    /// One target switch by config key (`dock`, `tray` or `panel`);
+    /// `None` for any other key.
+    pub fn target(&self, key: &str) -> Option<bool> {
+        match key {
+            "dock" => Some(self.dock),
+            "tray" => Some(self.tray),
+            "panel" => Some(self.panel),
+            _ => None,
+        }
+    }
+}
+
+/// The current palette state from an already loaded config. Colours go
+/// through the tolerant reader ([`colors`]): broken swatches are
+/// dropped for display, while [`apply`] rejects them on save.
+pub fn palette_state(config: &Config) -> PaletteState {
+    let flags = settings(config);
+    let flag = |key: &str| flags.get(key).copied().unwrap_or(false);
+    PaletteState {
+        colors: colors(config),
+        discrete: flag("discrete"),
+        wallpaper: flag("wallpaper"),
+        dock: flag("dock"),
+        tray: flag("tray"),
+        panel: flag("panel"),
+    }
+}
+
+/// The current palette state from the saved config, for opening the
+/// dialog. A corrupt config is an error, never silently replaced.
+pub fn current_state(paths: &Paths) -> Result<PaletteState, BoxError> {
+    Ok(palette_state(&load_config(paths)?))
+}
+
+/// Strict colour validation for saving: exactly two to five `#RRGGBB`
+/// strings, normalised to upper case. Unlike the tolerant reader, a
+/// broken swatch is an error here, so a bad edit can never silently
+/// overwrite a good palette with a fallback.
+fn normalized_colors(colors: &[String]) -> Result<Vec<String>, BoxError> {
+    if !(2..=5).contains(&colors.len()) {
+        return Err(format!(
+            "Палитра должна содержать от 2 до 5 цветов, получено {}",
+            colors.len()
+        )
+        .into());
+    }
+    let mut normalized = Vec::with_capacity(colors.len());
+    for (index, color) in colors.iter().enumerate() {
+        let color = color.trim();
+        if !is_hex_color(color) {
+            return Err(
+                format!("Цвет палитры №{} должен быть в формате #RRGGBB", index + 1).into(),
+            );
+        }
+        normalized.push(color.to_uppercase());
+    }
+    Ok(normalized)
+}
+
+fn apply_in(roots: &Roots, config_path: &Path, requested: &PaletteState) -> Result<bool, BoxError> {
+    // 1. Validate before touching anything on disk.
+    let colors = normalized_colors(&requested.colors)?;
+    let mut config = Config::load_from(config_path)?;
+    // An unavailable target cannot be newly enabled, mirroring the
+    // Python dialog where its switch is insensitive. Keeping an
+    // already-enabled unavailable target, or switching it off, is
+    // allowed: that is not a new enable.
+    let current = settings(&config);
+    for &(key, _, _) in TARGET_DEFS {
+        let enabling =
+            requested.target(key).unwrap_or(false) && !current.get(key).copied().unwrap_or(false);
+        if enabling && !available_in(roots, key) {
+            return Err(format!("Цель палитры «{key}» недоступна на этой машине").into());
+        }
+    }
+    // 2. Save the whole palette section in one atomic publish,
+    // preserving unknown fields at the root and inside `palette`.
+    let section = config.section_mut("palette");
+    section.insert(
+        "colors".to_owned(),
+        Value::Array(colors.into_iter().map(Value::String).collect()),
+    );
+    for (key, value) in [
+        ("dock", requested.dock),
+        ("tray", requested.tray),
+        ("panel", requested.panel),
+        ("discrete", requested.discrete),
+        ("wallpaper", requested.wallpaper),
+    ] {
+        section.insert(key.to_owned(), Value::Bool(value));
+    }
+    config.save_to(config_path)?;
+    // 3. Only then install/heal the shell integration for the saved
+    // settings. If that fails the config is already saved, so say so
+    // in the error instead of claiming full success; a later `heal`
+    // can retry the integration from the saved state.
+    install_in(roots, &config, false).map_err(|err| {
+        format!("Палитра сохранена в config, но интеграция оболочки не применена: {err}").into()
+    })
+}
+
+/// Apply a palette state from the dialog: validate and normalise the
+/// colours, save `colors` + `discrete` + `wallpaper` + target switches
+/// to the config in one atomic publish (unknown config fields are
+/// preserved), then install the shell integration for the saved
+/// settings. Returns whether the integration changed anything.
+///
+/// Invalid colours and newly enabling an unavailable target are
+/// rejected before anything is written. If saving succeeds but the
+/// install fails, the returned error says the palette was saved, so
+/// the caller must not report full success.
+pub fn apply(paths: &Paths, requested: &PaletteState) -> Result<bool, BoxError> {
+    apply_in(&Roots::from_paths(paths), &paths.config, requested)
+}
+
+/// Ryoku's wallpaper-derived accent file.
+pub fn wallpaper_path(paths: &Paths) -> PathBuf {
+    Roots::from_paths(paths)
+        .cache_home
+        .join("ryoku/colors.json")
+}
+
+fn wallpaper_accent_at(path: &Path) -> Option<String> {
+    // A broken or half-written colors.json is a normal transient state:
+    // never panic, just report no accent.
+    let text = fs::read_to_string(path).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    let primary = data.get("primary")?.as_str()?;
+    is_hex_color(primary).then(|| primary.to_uppercase())
+}
+
+/// The wallpaper accent (`primary` in `~/.cache/ryoku/colors.json`), if the
+/// file currently holds a valid colour.
+pub fn wallpaper_accent(paths: &Paths) -> Option<String> {
+    wallpaper_accent_at(&wallpaper_path(paths))
+}
+
+/// Substitute the wallpaper accent for display only. The manual first
+/// swatch in the config survives toggling `wallpaper`.
+pub fn effective_colors(colors: &[String], follow: bool, accent: Option<&str>) -> Vec<String> {
+    match accent {
+        Some(accent) if follow && is_hex_color(accent) && !colors.is_empty() => {
+            let mut effective = vec![accent.to_uppercase()];
+            effective.extend(colors.iter().skip(1).cloned());
+            effective
+        }
+        _ => colors.to_vec(),
+    }
+}
+
+fn surfaces_for(key: &str) -> &'static [&'static str] {
+    SURFACES
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, files)| *files)
+        .unwrap_or(&[])
+}
+
+fn available_in(roots: &Roots, key: &str) -> bool {
+    surfaces_for(key).iter().any(|rel| roots.source_exists(rel))
+}
+
+/// Whether a target can be patched on this machine. `path` is a target's
+/// primary live path (see [`targets`]); the target counts as available
+/// when any of its surface files exists in the store, the pristine tree,
+/// the live tree or the overlay.
+pub fn available(path: &Path) -> bool {
+    for (key, _, primary) in TARGET_DEFS {
+        if path.ends_with(primary) {
+            let depth = Path::new(primary).components().count();
+            if let Some(live) = path.ancestors().nth(depth) {
+                let config_home = live
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| live.to_path_buf());
+                let roots =
+                    Roots::from_config_home(config_home, xdg_dir("XDG_CACHE_HOME", &[".cache"]));
+                return available_in(&roots, key);
+            }
+        }
+    }
+    path.is_file()
+}
+
+// ---------------------------------------------------------------------------
+// QML patching
+// ---------------------------------------------------------------------------
+
+fn file_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn replace_once(text: &str, old: &str, new: &str, rel: &str) -> Result<String, BoxError> {
+    if text.matches(old).count() != 1 {
+        return Err(format!("Версия {} не поддерживается", file_name(rel)).into());
+    }
+    Ok(text.replacen(old, new, 1))
+}
+
+/// Split a line into its space indent and the rest, when it has one.
+fn indented(line: &str) -> Option<(&str, &str)> {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    if indent_len == 0 {
+        return None;
+    }
+    Some((&line[..indent_len], &line[indent_len..]))
+}
+
+/// Add a layer to the item whose line matches, never to its background.
+fn layer_where<F: Fn(&str) -> bool>(
+    text: &str,
+    key: &str,
+    multiple: bool,
+    matches: F,
+) -> Result<String, BoxError> {
+    let mut out: Vec<String> = Vec::new();
+    let mut count = 0;
+    for line in text.split('\n') {
+        out.push(line.to_owned());
+        if let Some((indent, rest)) = indented(line) {
+            if matches(rest) {
+                count += 1;
+                out.push(format!(
+                    "{indent}layer.enabled: Iconize.Palette.{key}Enabled && visible"
+                ));
+                out.push(format!("{indent}layer.smooth: true"));
+                out.push(format!("{indent}layer.textureSize: {LAYER_SIZE}"));
+                out.push(format!("{indent}{DOCK_EFFECT}"));
+            }
+        }
+    }
+    if count != 1 && !(multiple && count > 1) {
+        return Err("Не найден элемент Ryoku для палитры".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn layer(text: &str, anchor: &str, key: &str, multiple: bool) -> Result<String, BoxError> {
+    layer_where(text, key, multiple, |rest| rest == anchor)
+        .map_err(|_| format!("Не найден элемент Ryoku «{anchor}»").into())
+}
+
+const PANEL_ANCHOR: &str = "        anchors.margins: root.contentInset";
+
+fn panel_layer() -> String {
+    format!(
+        "        layer.enabled: root.iconizePanel && visible && width > 0 && height > 0\n        layer.smooth: true\n        layer.textureSize: {LAYER_SIZE}\n        layer.effect: Iconize.Colorize {{}}"
+    )
+}
+
+// The whole foreground is shared by built-in pieces, pinned apps and new
+// widget kinds. Keep the plate outside the effect and leave tray images to
+// IrisTrayIcon so a reversed palette can never be applied twice.
+const PANEL_BINDINGS: &str = r##"    readonly property bool iconizePanel: Iconize.Palette.panelEnabled
+        && root.kind !== "trayApp" && !(root.kind === "tray" && root.trayShowsApps)
+
+    // Feed the shader a grey value at a palette stop. Symbols favour the
+    // accent, numbers favour contrast. Dark ink must not disappear on black.
+    function iconizeTone(symbol: bool, base: color): color {
+        const colors = Iconize.Palette.colors
+        const accents = []
+        let best = 0, contrast = 0
+        for (let i = 0; i < colors.length; ++i) {
+            const ratio = ColorUtils.contrastRatio(colors[i], base)
+            if (ratio > contrast) { best = i; contrast = ratio }
+            if (ratio >= 2.0 && i < colors.length - 1) accents.push(i)
+        }
+        if (symbol && accents.length > 0) {
+            const position = Math.max(0, IrisPieces.extraIds.indexOf(root.kind))
+            best = accents[position % accents.length]
+        }
+        const v = best / Math.max(1, colors.length - 1)
+        return Qt.rgba(v, v, v, 1)
+    }
+    readonly property color iconizeBase: root.bare ? root.backdrop : (IrisStyle.light ? "#ffffff" : "#000000")
+    readonly property color iconizeSymbol: root.iconizePanel ? iconizeTone(true, iconizeBase) : root.ink
+    readonly property color iconizeNumber: root.iconizePanel ? iconizeTone(false, iconizeBase) : root.ink
+    readonly property color iconizeInverse: !root.iconizePanel ? root.ink :
+        iconizeTone(false, Iconize.Palette.colors[Math.round(iconizeNumber.r * (Iconize.Palette.colors.length - 1))])
+"##;
+
+const PANEL_EDITS: &[(&str, &str)] = &[
+    (
+        "    component Glyph: MaterialSymbol {\n        fill: 1\n        color: root.ink",
+        "    component Glyph: MaterialSymbol {\n        fill: 1\n        property color iconizeOriginal: root.ink\n        color: !root.iconizePanel ? iconizeOriginal : root.kind === \"focus\" && Notifications.silent\n            ? root.iconizeInverse : root.iconizeSymbol",
+    ),
+    (
+        "    component FaceText: IrisText {\n        color: root.ink",
+        "    component FaceText: IrisText {\n        property color iconizeOriginal: root.ink\n        color: !root.iconizePanel ? iconizeOriginal : root.kind === \"calendar\" && !/[0-9]/.test(text)\n            ? root.iconizeSymbol : root.iconizeNumber",
+    ),
+    (
+        "color: Notifications.silent ? IrisStyle.identity.indigo : \"transparent\"",
+        "color: Notifications.silent ? (root.iconizePanel ? root.iconizeNumber : IrisStyle.identity.indigo) : \"transparent\"",
+    ),
+    (
+        "tint: vitalsFace.state",
+        "tint: root.iconizePanel ? root.iconizeSymbol : vitalsFace.state",
+    ),
+];
+
+fn patch_panel(rel: &str, text: &str, installed: bool) -> Result<String, BoxError> {
+    if installed {
+        if text.matches(&panel_layer()).count() == 1 && text.matches(PANEL_BINDINGS).count() == 1 {
+            return Ok(text.to_owned());
+        }
+        return Err(format!("Неполная интеграция в {}", file_name(rel)).into());
+    }
+    let anchor = "    property string kind: \"\"";
+    let text = replace_once(text, anchor, &format!("{anchor}\n{PANEL_BINDINGS}"), rel)?;
+    // Redirect only direct colour bindings of Glyph/FaceText usages. Their
+    // native bindings remain live for an exact reset when disabled.
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    for start in 0..lines.len() {
+        let Some((indent, rest)) =
+            indented(&lines[start]).map(|(i, r)| (i.to_owned(), r.to_owned()))
+        else {
+            continue;
+        };
+        if rest != "Glyph {" && rest != "FaceText {" {
+            continue;
+        }
+        let closing = format!("{indent}}}");
+        if let Some(end) = (start + 1..lines.len()).find(|&i| lines[i] == closing) {
+            let direct = format!("{indent}    color:");
+            for line in &mut lines[start + 1..end] {
+                if let Some(rest) = line.strip_prefix(&direct) {
+                    *line = format!("{indent}    iconizeOriginal:{rest}");
+                }
+            }
+        }
+    }
+    let mut text = lines.join("\n");
+    for (old, new) in PANEL_EDITS {
+        text = replace_once(&text, old, new, rel)?;
+    }
+    replace_once(
+        &text,
+        PANEL_ANCHOR,
+        &format!("{PANEL_ANCHOR}\n{}", panel_layer()),
+        rel,
+    )
+}
+
+/// Wrap `IrisPieces.appIcon(x)` in the reactive override lookup.
+fn wrap_dock_icon(text: &str) -> String {
+    const NEEDLE: &str = "IrisPieces.appIcon(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(NEEDLE) {
+        let after = &rest[at + NEEDLE.len()..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let inner = &after[..close];
+        let already = out.trim_end().ends_with("||") || rest[..at].trim_end().ends_with("||");
+        if inner.contains('(') || inner.contains('\n') || already {
+            out.push_str(&rest[..at + NEEDLE.len()]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        out.push_str(&format!(
+            "(Iconize.Palette.dockIcon({inner}) || IrisPieces.appIcon({inner}))"
+        ));
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn patch_shima(rel: &str, text: &str) -> Result<String, BoxError> {
+    let mut text = text.to_owned();
+    // All normal, running, menu and preview images bind to the same lookup.
+    // The zoomed image inherits the regular image's *source*, not its pixels.
+    if file_name(rel) == "IrisDock.qml" {
+        text = layer(&text, "id: appIcon", "dock", false)?;
+        if text.contains("id: launcherGlyph") {
+            text = layer(&text, "id: launcherGlyph", "dock", false)?;
+        }
+        if text.contains("id: largeIcon") {
+            // Keep Shima's existing oversampled mipmap when zooming. A second
+            // texture or a second layer.enabled binding would break this item.
+            let new = "layer.enabled: root.magnify\n                                        layer.effect: Iconize.Palette.dockEnabled ? iconizeZoom : null\n                                        Component { id: iconizeZoom; Iconize.Colorize {} }";
+            text = replace_once(&text, "layer.enabled: root.magnify", new, rel)?;
+        }
+        let menu = "icon: IrisPieces.appIcon(menu.app?.appId ?? \"\")";
+        if text.contains(menu) {
+            text = layer(&text, menu, "dock", true)?;
+        }
+    } else {
+        text = layer(
+            &text,
+            "visible: dockIcon.modelData.launcher !== true",
+            "dock",
+            false,
+        )?;
+        text = layer(
+            &text,
+            "visible: dockIcon.modelData.launcher === true",
+            "dock",
+            false,
+        )?;
+    }
+    Ok(wrap_dock_icon(&text))
+}
+
+fn patch_native_dock(rel: &str, text: &str) -> Result<String, BoxError> {
+    // Ryoku's Seal design already has a silhouette effect. Restore both the
+    // condition and the original MultiEffect whenever the palette is off.
+    let old = "layer.enabled: item.band.style === \"seal\" && item.count === 0";
+    let mut text = text.to_owned();
+    if text.contains(old) {
+        let condition = old.split_once(": ").map(|(_, rest)| rest).unwrap_or(old);
+        text = replace_once(&text, old, &format!("{DOCK_LAYER} || ({condition})"), rel)?;
+        let mut lines: Vec<String> = Vec::new();
+        let mut count = 0;
+        for line in text.split('\n') {
+            let effect = indented(line).and_then(|(indent, rest)| {
+                let body = rest.strip_prefix("layer.effect: MultiEffect {")?;
+                let body = body.strip_suffix('}')?;
+                if body.contains('{') || body.contains('}') {
+                    return None;
+                }
+                Some((indent.to_owned(), format!("MultiEffect {{{body}}}")))
+            });
+            match effect {
+                Some((indent, multi)) => {
+                    count += 1;
+                    lines.push(format!("{indent}layer.smooth: true"));
+                    lines.push(format!(
+                        "{indent}layer.textureSize: Iconize.Palette.dockEnabled ? {LAYER_SIZE} : Qt.size(0, 0)"
+                    ));
+                    lines.push(format!(
+                        "{indent}layer.effect: Iconize.Palette.dockEnabled ? iconizeDock : iconizeSeal"
+                    ));
+                    lines.push(format!(
+                        "{indent}Component {{ id: iconizeDock; Iconize.Colorize {{}} }}"
+                    ));
+                    lines.push(format!("{indent}Component {{ id: iconizeSeal; {multi} }}"));
+                }
+                None => lines.push(line.to_owned()),
+            }
+        }
+        if count != 1 {
+            return Err(format!("Версия {} не поддерживается", file_name(rel)).into());
+        }
+        text = lines.join("\n");
+    } else {
+        if text.contains("layer.enabled:") {
+            return Err(format!("Неизвестный эффект в {}", file_name(rel)).into());
+        }
+        text = layer(&text, "id: dockIcon", "dock", false)?;
+    }
+    text = layer(&text, "visible: !dockIcon.visible", "dock", false)?;
+    replace_once(
+        &text,
+        "source: Dock.iconFor(item.className)",
+        "source: Iconize.Palette.dockSource(item.className) || Dock.iconFor(item.className)",
+        rel,
+    )
+}
+
+/// Rewrite this image's `sourceSize: Qt.size(` to follow the layer texture.
+fn rewrite_source_size(text: &str, name: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let id_line = format!("id: {name}");
+    let Some(start) = lines
+        .iter()
+        .position(|line| indented(line).is_some_and(|(_, rest)| rest == id_line))
+    else {
+        return text.to_owned();
+    };
+    for line in &mut lines[start + 1..] {
+        if line.contains('{') || line.contains('}') {
+            break;
+        }
+        if let Some((indent, rest)) = indented(line).map(|(i, r)| (i.to_owned(), r.to_owned())) {
+            if let Some(size) = rest.strip_prefix("sourceSize: Qt.size(") {
+                *line = format!(
+                    "{indent}sourceSize: Iconize.Palette.dockEnabled ? layer.textureSize : Qt.size({size}"
+                );
+                break;
+            }
+            if rest.starts_with("sourceSize:") {
+                break;
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn patch_dock(rel: &str, text: &str, installed: bool) -> Result<String, BoxError> {
+    let mut text = text.to_owned();
+    // Upgrade existing layers in place. Never stack a second effect.
+    if installed {
+        if text.matches(DOCK_LAYER).count() != 6 || text.matches(DOCK_EFFECT).count() != 6 {
+            return Err(format!("Неполная интеграция в {}", file_name(rel)).into());
+        }
+        if text
+            .matches(&format!("layer.textureSize: {LAYER_SIZE}"))
+            .count()
+            == 6
+        {
+            return Ok(text);
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut removed = 0;
+        let mut iter = text.split('\n').peekable();
+        while let Some(line) = iter.next() {
+            let is_layer = indented(line).is_some_and(|(_, rest)| rest == DOCK_LAYER);
+            let next_is_effect = iter
+                .peek()
+                .is_some_and(|next| indented(next).is_some_and(|(_, rest)| rest == DOCK_EFFECT));
+            if is_layer && next_is_effect {
+                iter.next();
+                removed += 1;
+                continue;
+            }
+            lines.push(line.to_owned());
+        }
+        if removed != 6 {
+            return Err(format!("Версия {} не поддерживается", file_name(rel)).into());
+        }
+        text = lines.join("\n");
+    }
+    // Pinned, running and picker images, plus the glyph fallback for each.
+    for name in ["appIcon", "runningAppIcon", "pIcon"] {
+        // Match only this Image's original binding, before adding the effect.
+        text = rewrite_source_size(&text, name);
+        text = layer(&text, &format!("id: {name}"), "dock", false)
+            .map_err(|_| format!("Версия {} не поддерживается", file_name(rel)))?;
+        let visible = |rest: &str| {
+            let Some(rest) = rest.strip_prefix("visible: ") else {
+                return false;
+            };
+            let rest = rest.strip_prefix('!').unwrap_or(rest);
+            let Some(rest) = rest.strip_prefix(name) else {
+                return false;
+            };
+            rest.starts_with(".source") || rest.starts_with(".visible")
+        };
+        // The dock layers use the bare `layer.enabled: ...dockEnabled`
+        // form, not the `&& visible` form of the generic helper.
+        text = dock_layer_where(&text, visible)
+            .ok_or_else(|| format!("Версия {} не поддерживается", file_name(rel)))?;
+    }
+    Ok(text)
+}
+
+/// Like [`layer_where`] for the dock, whose layers key off `dockEnabled`
+/// alone. Also used for the `id:` anchors via a wrapper below.
+fn dock_layer_where<F: Fn(&str) -> bool>(text: &str, matches: F) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut count = 0;
+    for line in text.split('\n') {
+        out.push(line.to_owned());
+        if let Some((indent, rest)) = indented(line) {
+            if matches(rest) {
+                count += 1;
+                out.push(format!("{indent}{DOCK_LAYER}"));
+                out.push(format!("{indent}layer.smooth: true"));
+                out.push(format!("{indent}layer.textureSize: {LAYER_SIZE}"));
+                out.push(format!("{indent}{DOCK_EFFECT}"));
+            }
+        }
+    }
+    (count == 1).then(|| out.join("\n"))
+}
+
+fn patch(rel: &str, source: &str) -> Result<String, BoxError> {
+    let installed = source.contains(IMPORT);
+    let mut text = source.to_owned();
+    if !installed {
+        text = replace_once(
+            &text,
+            "import QtQuick\n",
+            &format!("import QtQuick\n{IMPORT}"),
+            rel,
+        )?;
+    }
+    match rel {
+        PANEL => return patch_panel(rel, &text, installed),
+        TRAY => {
+            let new = new_effect();
+            if installed && text.matches(&new).count() == 1 {
+                return Ok(text);
+            }
+            return replace_once(
+                &text,
+                if installed { V1_EFFECT } else { OLD_EFFECT },
+                &new,
+                rel,
+            );
+        }
+        DOCK => return patch_dock(rel, &text, installed),
+        _ => {}
+    }
+    if installed {
+        return Ok(text);
+    }
+    if rel == SHIMA || rel == DOCK_SCENE {
+        return patch_shima(rel, &text);
+    }
+    if rel == NATIVE_DOCK {
+        return patch_native_dock(rel, &text);
+    }
+    if let Some((_, anchor)) = TRAY_IMAGES.iter().find(|(name, _)| *name == rel) {
+        text = layer(&text, anchor, "tray", false)?;
+        if text.contains("visible: !overflowIcon.visible") {
+            text = layer(&text, "visible: !overflowIcon.visible", "tray", false)?;
+        }
+        return Ok(text);
+    }
+    if let Some((_, anchor)) = DOCK_IMAGES.iter().find(|(name, _)| *name == rel) {
+        return layer(&text, anchor, "dock", false);
+    }
+    Err(format!("Неизвестный файл палитры: {rel}").into())
+}
+
+/// IrisStage passes native SystemTray items, bypassing the daemon proxy:
+/// route `TrayService.getSafeIcon(x)` through the tray override lookup.
+fn patch_iris(text: &str) -> Result<String, BoxError> {
+    if text.contains(IRIS_IMPORT) {
+        return Ok(text.to_owned());
+    }
+    const NEEDLE: &str = "TrayService.getSafeIcon(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut count = 0;
+    while let Some(at) = rest.find(NEEDLE) {
+        let after = &rest[at + NEEDLE.len()..];
+        let inner_len = after
+            .char_indices()
+            .take_while(|(_, ch)| {
+                ch.is_alphanumeric() || *ch == '_' || *ch == '.' || ch.is_whitespace()
+            })
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        let inner = after[..inner_len].trim();
+        let valid = !inner.is_empty()
+            && inner
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+            && after[inner_len..].starts_with(')');
+        if !valid {
+            out.push_str(&rest[..at + NEEDLE.len()]);
+            rest = after;
+            continue;
+        }
+        count += 1;
+        out.push_str(&rest[..at]);
+        out.push_str(&format!(
+            "(IconizeTray.Tray.iconizeSource({inner}) || TrayService.getSafeIcon({inner}))"
+        ));
+        rest = &after[inner_len + 1..];
+    }
+    out.push_str(rest);
+    if count == 0 || !out.contains("import QtQuick\n") {
+        return Err("Не найдена привязка значка в трее Shima".into());
+    }
+    Ok(out.replacen(
+        "import QtQuick\n",
+        &format!("import QtQuick\n{IRIS_IMPORT}"),
+        1,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Planning changes
+// ---------------------------------------------------------------------------
+
+type Changes = BTreeMap<PathBuf, Vec<u8>>;
+
+fn is_ours(rel: &str, text: &str) -> bool {
+    text.contains(IMPORT)
+        || text.contains(IRIS_IMPORT)
+        || text.starts_with(BRIDGE)
+        || (rel == PREVIEW
+            && text.contains("IrisTrayIcon {")
+            && text.contains("TrayService.getSafeIcon(trayEntry.modelData)"))
+}
+
+/// Queue `text` for both the live tree and the overlay, refusing to
+/// overwrite a manual overlay edit that carries no Iconize marker.
+fn add_change(roots: &Roots, changes: &mut Changes, rel: &str, text: &str) -> Result<(), BoxError> {
+    let overlay = roots.overlay.join(rel);
+    if let Ok(meta) = fs::symlink_metadata(&overlay) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Уже есть пользовательский файл Ryoku: {}",
+                overlay.display()
+            )
+            .into());
+        }
+        if meta.is_file() {
+            let previous = roots.read(&overlay);
+            if previous != text && !is_ours(rel, &previous) {
+                return Err(format!(
+                    "Уже есть пользовательский файл Ryoku: {}",
+                    overlay.display()
+                )
+                .into());
+            }
+        }
+    }
+    changes.insert(roots.live.join(rel), text.as_bytes().to_vec());
+    changes.insert(overlay, text.as_bytes().to_vec());
+    Ok(())
+}
+
+/// Keep local imports beside the patched type instead of the original.
+fn bridge(roots: &Roots, changes: &mut Changes, rel: &str) -> Result<(), BoxError> {
+    if changes.contains_key(&roots.live.join(rel)) {
+        return Ok(());
+    }
+    if let Some(source) = roots.source_text(rel) {
+        let text = format!("{BRIDGE}{}", source.strip_prefix(BRIDGE).unwrap_or(&source));
+        add_change(roots, changes, rel, &text)?;
+    }
+    Ok(())
+}
+
+fn file_uri(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut uri = String::from("file://");
+    for byte in absolute.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// The file token span of a qmldir type line, when the line declares one.
+fn qmldir_file_token(line: &str) -> Option<(usize, usize)> {
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(begin) = start.take() {
+                tokens.push((begin, &line[begin..i]));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(begin) = start {
+        tokens.push((begin, &line[begin..]));
+    }
+    let mut index = 0;
+    if matches!(
+        tokens.get(index).map(|(_, t)| *t),
+        Some("singleton") | Some("internal")
+    ) {
+        index += 1;
+    }
+    let name = tokens.get(index)?.1;
+    if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    index += 1;
+    if let Some((_, token)) = tokens.get(index) {
+        let mut parts = token.split('.');
+        let version = matches!((parts.next(), parts.next(), parts.next()),
+            (Some(major), Some(minor), None)
+            if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit())
+                && !minor.is_empty() && minor.chars().all(|c| c.is_ascii_digit()));
+        if version {
+            index += 1;
+        }
+    }
+    let (begin, file) = *tokens.get(index)?;
+    if file.contains(':')
+        || !(file.ends_with(".qml") || file.ends_with(".js") || file.ends_with(".mjs"))
+    {
+        return None;
+    }
+    let rest = line[begin + file.len()..].trim_start();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    Some((begin, begin + file.len()))
+}
+
+/// Expose patched types first in QML_IMPORT_PATH without forking a module.
+///
+/// Qt resolves a named module from a single qmldir. Forward unchanged types
+/// via the stable store symlink so updates still reach them. Same-directory
+/// references resolve beside their caller, so callers of patched types must
+/// also be listed in `local_files`.
+fn module_changes(
+    roots: &Roots,
+    folder: &Path,
+    local_files: &[PathBuf],
+    changes: &mut Changes,
+) -> Result<(), BoxError> {
+    let descriptor = folder.join("qmldir");
+    let source = roots.store.join(&descriptor);
+    if !source.is_file() {
+        return Ok(());
+    }
+    let overlay = roots.overlay.join(&descriptor);
+    if overlay.is_file() && !roots.read(&overlay).contains(MODULE_MARKER) {
+        return Err(format!("Уже есть пользовательский qmldir: {}", overlay.display()).into());
+    }
+    let mut local: BTreeSet<String> = local_files
+        .iter()
+        .filter(|path| path.parent() == Some(folder))
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    // Other user overrides in this module should keep their own bindings.
+    if let Ok(entries) = fs::read_dir(roots.overlay.join(folder)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "qml") {
+                if let Some(name) = path.file_name() {
+                    local.insert(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for line in roots.read(&source).split('\n') {
+        let mut line = line.to_owned();
+        if let Some((begin, end)) = qmldir_file_token(&line) {
+            let file = line[begin..end].to_owned();
+            if !local.contains(&file) {
+                let uri = file_uri(&source.parent().unwrap_or(&roots.store).join(&file));
+                line.replace_range(begin..end, &uri);
+            }
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.push(MODULE_MARKER.to_owned());
+    let text = format!("{}\n", lines.join("\n"));
+    changes.insert(roots.live.join(&descriptor), text.as_bytes().to_vec());
+    changes.insert(overlay, text.into_bytes());
+    Ok(())
+}
+
+/// Run one planning step. In tolerant (heal) mode a failure is recorded and
+/// planning continues with the remaining targets; otherwise it aborts
+/// before anything is published.
+fn attempt<F: FnOnce() -> Result<(), BoxError>>(
+    tolerant: bool,
+    error: &mut Option<BoxError>,
+    step: F,
+) -> Result<(), BoxError> {
+    match step() {
+        Ok(()) => Ok(()),
+        Err(err) if tolerant => {
+            if error.is_none() {
+                *error = Some(err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn enabled_targets(config: &Config) -> BTreeMap<String, bool> {
+    let mut enabled = settings(config);
+    // The dock lookup also serves plain icon overrides, palette or not.
+    let overrides = config
+        .section("overrides")
+        .is_some_and(|map| !map.is_empty());
+    if overrides {
+        enabled.insert("dock".to_owned(), true);
+    }
+    enabled
+}
+
+/// Plan every patched file for the enabled targets. Missing sources are
+/// skipped; already-installed overlays are kept in sync with new store
+/// versions even while their switch is off.
+fn plan(
+    roots: &Roots,
+    enabled: &BTreeMap<String, bool>,
+    tolerant: bool,
+    include_iris_tray: bool,
+) -> Result<(Changes, Option<BoxError>), BoxError> {
+    let mut changes = Changes::new();
+    let mut error: Option<BoxError> = None;
+    // The native tray integration composes with the palette on shared files.
+    // A tray install/heal plan generates Tray.qml in the same atomic publish,
+    // so it must request the iris bridge even on a fresh overlay where no
+    // iconizeSource exists yet. A palette-only plan composes only with a
+    // native tray that is already installed.
+    let native = include_iris_tray
+        || roots
+            .read(&roots.overlay.join(TRAY_SERVICE))
+            .contains("function iconizeSource(");
+    for (key, files) in SURFACES {
+        for rel in *files {
+            let on = enabled.get(*key).copied().unwrap_or(false);
+            let installed = roots.read(&roots.overlay.join(rel)).contains(IMPORT);
+            if !on && !installed {
+                continue;
+            }
+            let Some(source) = roots.source_text(rel) else {
+                continue; // a missing target never blocks the others
+            };
+            attempt(tolerant, &mut error, || {
+                let text = patch(rel, &source)?;
+                add_change(roots, &mut changes, rel, &text)
+            })?;
+        }
+    }
+    if changes.contains_key(&roots.live.join(SHIMA)) {
+        attempt(tolerant, &mut error, || {
+            bridge(roots, &mut changes, SHIMA_SURFACE)
+        })?;
+        if let Some(scene) = roots.source_text(DOCK_SCENE) {
+            if scene.contains("visible: dockIcon.modelData.launcher !== true") {
+                attempt(tolerant, &mut error, || {
+                    let text = patch(DOCK_SCENE, &scene)?;
+                    add_change(roots, &mut changes, DOCK_SCENE, &text)
+                })?;
+            }
+        }
+    }
+    if changes.contains_key(&roots.live.join(TRAY)) || native {
+        attempt(tolerant, &mut error, || bridge(roots, &mut changes, PANEL))?;
+        for rel in [PREVIEW, TRAY_SCENE] {
+            let Some(source) = roots.source_text(rel) else {
+                continue;
+            };
+            if !source.contains("TrayService.getSafeIcon(trayEntry.modelData)") {
+                continue;
+            }
+            if !changes.contains_key(&roots.live.join(TRAY)) {
+                attempt(tolerant, &mut error, || bridge(roots, &mut changes, rel))?;
+                continue;
+            }
+            attempt(tolerant, &mut error, || {
+                let lines: Vec<String> = source
+                    .split_inclusive('\n')
+                    .map(|line| {
+                        if line.contains("TrayService.getSafeIcon(trayEntry.modelData)") {
+                            line.replacen("IconImage {", "IrisTrayIcon {", 1)
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect();
+                let joined = lines.concat();
+                let text = format!("{BRIDGE}{}", joined.strip_prefix(BRIDGE).unwrap_or(&joined));
+                add_change(roots, &mut changes, rel, &text)
+            })?;
+        }
+    }
+    if changes.contains_key(&roots.live.join(PANEL)) {
+        attempt(tolerant, &mut error, || {
+            bridge(roots, &mut changes, TRAY_STRIP)
+        })?;
+    }
+    if native {
+        for rel in [PANEL, TRAY_STRIP, PREVIEW, TRAY_SCENE] {
+            let Some(current) = changes.get(&roots.live.join(rel)).cloned() else {
+                continue;
+            };
+            let current = String::from_utf8_lossy(&current).into_owned();
+            if current.contains("TrayService.getSafeIcon(") {
+                attempt(tolerant, &mut error, || {
+                    let text = patch_iris(&current)?;
+                    add_change(roots, &mut changes, rel, &text)
+                })?;
+            }
+        }
+    }
+    let local: Vec<PathBuf> = changes
+        .keys()
+        .filter_map(|path| path.strip_prefix(&roots.live).ok().map(Path::to_path_buf))
+        .collect();
+    let folders: BTreeSet<PathBuf> = local
+        .iter()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    for folder in folders {
+        attempt(tolerant, &mut error, || {
+            module_changes(roots, &folder, &local, &mut changes)
+        })?;
+    }
+    Ok((changes, error))
+}
+
+fn module_files(roots: &Roots) -> Changes {
+    let mut files = Changes::new();
+    for (name, data) in [
+        ("palette.frag.qsb", PALETTE_QSB.to_vec()),
+        ("Palette.qml", PALETTE_QML.as_bytes().to_vec()),
+        ("Colorize.qml", COLORIZE_QML.as_bytes().to_vec()),
+        ("qmldir", MODULE_QMLDIR.as_bytes().to_vec()),
+    ] {
+        let rel = Path::new("IconizePalette").join(name);
+        files.insert(roots.live.join(&rel), data.clone());
+        files.insert(roots.overlay.join(&rel), data);
+    }
+    files
+}
+
+type PendingChange = (PathBuf, Option<Vec<u8>>, Vec<u8>, u32);
+
+/// Publish planned files atomically, backing up live originals once and
+/// rolling back on failure. With `overlay_only`, live files are only
+/// compared (Ryoku materializes them from the overlay) and a difference
+/// still counts as a change.
+fn publish_changes(roots: &Roots, changes: &Changes, overlay_only: bool) -> Result<bool, BoxError> {
+    let mut live_differs = false;
+    let mut pending: Vec<PendingChange> = Vec::new();
+    for (path, content) in changes {
+        let in_overlay = path.starts_with(&roots.overlay);
+        if overlay_only && !in_overlay {
+            if fs::read(path).ok().as_deref() != Some(content.as_slice()) {
+                live_differs = true;
+            }
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Нельзя заменить ссылку {}", path.display()).into());
+            }
+            if !meta.is_file() {
+                return Err(format!("Не файл: {}", path.display()).into());
+            }
+        }
+        let old = if path.is_file() {
+            Some(fs::read(path)?)
+        } else {
+            None
+        };
+        if old.as_deref() != Some(content.as_slice()) {
+            let mode = fs::metadata(path)
+                .map(|meta| meta.permissions().mode() & 0o777)
+                .unwrap_or(0o644);
+            pending.push((path.clone(), old, content.clone(), mode));
+        }
+    }
+    let module_live = roots.live.join("IconizePalette");
+    for (path, old, _, mode) in &pending {
+        let Some(old) = old else { continue };
+        if !path.starts_with(&roots.live) || path.starts_with(&module_live) {
+            continue;
+        }
+        let backup = path.with_extension("qml.before-iconize");
+        if fs::symlink_metadata(&backup).is_err() {
+            publish(&backup, old, *mode)?;
+        }
+    }
+    let mut written: Vec<(PathBuf, Option<Vec<u8>>, u32)> = Vec::new();
+    let mut result: Result<(), BoxError> = Ok(());
+    for (path, old, content, mode) in &pending {
+        let current = if path.is_file() {
+            fs::read(path).ok()
+        } else {
+            None
+        };
+        if current != *old {
+            result = Err(format!(
+                "Файл {} изменился. Повторите применение",
+                file_name(&path.to_string_lossy())
+            )
+            .into());
+            break;
+        }
+        match publish(path, content, *mode) {
+            Ok(_) => written.push((path.clone(), old.clone(), *mode)),
+            Err(err) => {
+                result = Err(Box::new(err));
+                break;
+            }
+        }
+    }
+    if let Err(err) = result {
+        for (path, old, mode) in written.iter().rev() {
+            match old {
+                Some(bytes) => {
+                    let _ = publish(path, bytes, *mode);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        return Err(err);
+    }
+    Ok(!written.is_empty() || live_differs)
+}
+
+fn legacy_import_exists(roots: &Roots) -> bool {
+    SURFACES.iter().any(|(_, files)| {
+        files.iter().any(|rel| {
+            roots.read(&roots.live.join(rel)).contains(IMPORT)
+                || roots.read(&roots.overlay.join(rel)).contains(IMPORT)
+        })
+    })
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Whether the `IconizePalette` module belongs in this plan.
+///
+/// Python's `install` returns before publishing the module when no surface
+/// changes, and `heal` restores it for a legacy import. An already present
+/// module is also kept complete, so a missing `palette.frag.qsb` is healed
+/// and reported stale. The iris bridge alone imports `shell.services`, not
+/// the palette module, so it never creates the module by itself.
+fn module_wanted(roots: &Roots, changes: &Changes) -> bool {
+    if changes
+        .values()
+        .any(|content| contains_bytes(content, IMPORT.as_bytes()))
+        || legacy_import_exists(roots)
+    {
+        return true;
+    }
+    ["palette.frag.qsb", "Palette.qml", "Colorize.qml", "qmldir"]
+        .iter()
+        .any(|name| {
+            roots.overlay.join("IconizePalette").join(name).is_file()
+                || roots.live.join("IconizePalette").join(name).is_file()
+        })
+}
+
+fn install_in(roots: &Roots, config: &Config, tolerant: bool) -> Result<bool, BoxError> {
+    let enabled = enabled_targets(config);
+    let (mut changes, error) = plan(roots, &enabled, tolerant, false)?;
+    if changes.is_empty() && !module_wanted(roots, &changes) {
+        return match error {
+            Some(err) => Err(err),
+            None => Ok(false),
+        };
+    }
+    if module_wanted(roots, &changes) {
+        changes.extend(module_files(roots));
+    }
+    let changed = publish_changes(roots, &changes, false)?;
+    match error {
+        // Everything that could be healed was published; still report the
+        // target that could not be.
+        Some(err) => Err(err),
+        None => Ok(changed),
+    }
+}
+
+/// Install the palette integration for the saved settings into the live
+/// tree and the overlay. All patches are validated before publishing, so
+/// an unsupported surface version leaves every target untouched. Returns
+/// whether anything changed.
+pub fn install(paths: &Paths) -> Result<bool, BoxError> {
+    let roots = Roots::from_paths(paths);
+    let config = load_config(paths)?;
+    install_in(&roots, &config, false)
+}
+
+/// Restore the module and the enabled targets from the freshest
+/// store/pristine sources. A missing or unsupported target is skipped (the
+/// first such error is reported after the rest is published) and manual
+/// overlay edits are left alone. Returns whether anything changed.
+pub fn heal(paths: &Paths) -> Result<bool, BoxError> {
+    let roots = Roots::from_paths(paths);
+    let config = load_config(paths)?;
+    install_in(&roots, &config, true)
+}
+
+fn overlay_files_in(
+    roots: &Roots,
+    config: &Config,
+    include_iris_tray: bool,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, BoxError> {
+    let enabled = enabled_targets(config);
+    let (mut changes, _) = plan(roots, &enabled, false, include_iris_tray)?;
+    if module_wanted(roots, &changes) {
+        changes.extend(module_files(roots));
+    }
+    Ok(changes
+        .into_iter()
+        .filter(|(path, _)| path.starts_with(&roots.overlay))
+        .collect())
+}
+
+/// Palette overlay files composed with a native tray overlay that the
+/// caller is generating in the same atomic publish. The iris bridge files
+/// are included on a fresh overlay, before any `iconizeSource` exists on
+/// disk. This mirrors Python's `palette._changes({}, include_iris_tray=True)`
+/// in `tray._overlay_changes`, which is independent of the palette tray
+/// switch because native tray overrides must keep working with it off.
+pub fn overlay_files_for_tray(
+    paths: &Paths,
+    config: &Config,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, BoxError> {
+    overlay_files_in(&Roots::from_paths(paths), config, true)
+}
+
+fn which(program: &str) -> Option<PathBuf> {
+    env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn run(program: &Path, args: &[&str], failure: &str) -> Result<(), BoxError> {
+    let output = Command::new(program).args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(&stderr);
+    }
+    Err(format!("{failure}: {detail}").into())
+}
+
+fn materialize() -> Result<(), BoxError> {
+    let Some(ryoku) = which("ryoku") else {
+        return Err("Команда ryoku не найдена: overlay записан, но не применён".into());
+    };
+    run(&ryoku, &["materialize"], "ryoku materialize не удался")?;
+    match which("ryoku-shell") {
+        Some(shell) => run(&shell, &["reload"], "Перезагрузка Ryoku не удалась"),
+        None => run(&ryoku, &["reload"], "Перезагрузка Ryoku не удалась"),
+    }
+}
+
+/// Install the reactive dock lookup once when replacing an app icon, so
+/// overrides win in the dock even with the palette switch off. A no-op
+/// outside Ryoku or when no dock surface exists.
+pub fn ensure_dock(paths: &Paths) -> Result<(), BoxError> {
+    let roots = Roots::from_paths(paths);
+    let base_set = !env::var("ICONIZE_RYOKU_BASE")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    let socket = PathBuf::from(env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned()))
+        .join("ryoku-shell.sock");
+    let ryoku_present = roots.live.join(TRAY_SERVICE).is_file()
+        || roots.overlay.join(TRAY_SERVICE).is_file()
+        || socket.exists()
+        || base_set;
+    if !ryoku_present || !available_in(&roots, "dock") {
+        return Ok(());
+    }
+    let mut enabled = BTreeMap::new();
+    enabled.insert("dock".to_owned(), true);
+    let (mut changes, _) = plan(&roots, &enabled, false, false)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if module_wanted(&roots, &changes) {
+        changes.extend(module_files(&roots));
+    }
+    if publish_changes(&roots, &changes, true)? {
+        materialize()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            loop {
+                let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = env::temp_dir().join(format!(
+                    "iconize-palette-test-{label}-{}-{counter}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("failed to create temp dir: {err}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn roots(dir: &TempDir) -> Roots {
+        let config_home = dir.0.join("config");
+        Roots {
+            live: config_home.join("quickshell"),
+            overlay: config_home.join("ryoku/user_edits/quickshell"),
+            store: dir.0.join("store"),
+            pristine: dir.0.join("pristine"),
+            cache_home: dir.0.join("cache"),
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn config_with(palette: Value) -> Config {
+        let mut config = Config::default();
+        config.set_value("palette", palette);
+        config
+    }
+
+    fn tray_source() -> String {
+        format!("import QtQuick\nIconImage {{\n{OLD_EFFECT}\n}}")
+    }
+
+    #[test]
+    fn settings_defaults_and_round_trip() {
+        let mut config = Config::default();
+        let defaults = settings(&config);
+        assert_eq!(defaults.len(), SWITCHES.len());
+        assert!(defaults.values().all(|value| !value));
+        assert_eq!(colors(&config), vec!["#000000", "#FFFFFF"]);
+
+        set_setting(&mut config, "tray", true).unwrap();
+        set_setting(&mut config, "discrete", true).unwrap();
+        let round_trip = settings(&config);
+        assert!(round_trip["tray"] && round_trip["discrete"]);
+        assert!(!round_trip["dock"] && !round_trip["panel"] && !round_trip["wallpaper"]);
+        assert!(set_setting(&mut config, "bogus", true).is_err());
+
+        // Only a literal JSON true switches a target on.
+        let config = config_with(serde_json::json!({"dock": "true", "tray": 1, "panel": true}));
+        let flags = settings(&config);
+        assert!(!flags["dock"] && !flags["tray"] && flags["panel"]);
+    }
+
+    #[test]
+    fn broken_color_does_not_reset_the_palette() {
+        let mut config = config_with(serde_json::json!({
+            "colors": ["#112233", "blue", "#FFFFFF", 42, "#AABBCC"],
+            "tray": true,
+            "custom": "keep"
+        }));
+        assert_eq!(colors(&config), vec!["#112233", "#FFFFFF", "#AABBCC"]);
+        assert!(settings(&config)["tray"]);
+
+        set_setting(&mut config, "panel", true).unwrap();
+        let section = palette_section(&config).unwrap();
+        assert_eq!(
+            section["colors"],
+            serde_json::json!(["#112233", "#FFFFFF", "#AABBCC"])
+        );
+        assert_eq!(section["custom"], "keep");
+        assert!(settings(&config)["tray"] && settings(&config)["panel"]);
+
+        // A lone valid swatch is padded, not discarded.
+        let config = config_with(serde_json::json!({"colors": ["#123456", "?"]}));
+        assert_eq!(colors(&config), vec!["#123456", "#FFFFFF"]);
+        let config = config_with(serde_json::json!({"colors": ["?", "blue"]}));
+        assert_eq!(colors(&config), vec!["#000000", "#FFFFFF"]);
+    }
+
+    #[test]
+    fn overlay_files_contain_module_and_enabled_targets() {
+        let dir = TempDir::new("overlay");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        let config = config_with(serde_json::json!({"tray": true, "panel": true}));
+        let files = overlay_files_in(&roots, &config, false).unwrap();
+        let paths: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+        for name in ["Palette.qml", "Colorize.qml", "qmldir"] {
+            assert!(
+                paths.contains(&&roots.overlay.join("IconizePalette").join(name)),
+                "module file {name} missing"
+            );
+        }
+        let tray = files
+            .iter()
+            .find(|(path, _)| *path == roots.overlay.join(TRAY))
+            .expect("patched tray target");
+        assert!(String::from_utf8_lossy(&tray.1).contains(IMPORT));
+        assert!(String::from_utf8_lossy(&tray.1).contains("Iconize.Colorize"));
+        // The panel source does not exist anywhere: skipped, not an error.
+        assert!(!paths.contains(&&roots.overlay.join(PANEL)));
+        assert!(files
+            .iter()
+            .all(|(path, _)| path.starts_with(&roots.overlay)));
+    }
+
+    #[test]
+    fn fresh_tray_plan_includes_iris_bridge() {
+        let dir = TempDir::new("fresh-bridge");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        write(
+            &roots.store.join(PANEL),
+            "import QtQuick\nItem { IrisTrayIcon { source: TrayService.getSafeIcon(root.trayItem) } }",
+        );
+        write(
+            &roots.store.join(PREVIEW),
+            "import QtQuick\nItem { IconImage { source: TrayService.getSafeIcon(trayEntry.modelData) } }",
+        );
+        assert!(!roots.overlay.join(TRAY_SERVICE).exists());
+        let config = config_with(serde_json::json!({"tray": true}));
+        let files = overlay_files_in(&roots, &config, true).unwrap();
+        let panel = files
+            .iter()
+            .find(|(path, _)| *path == roots.overlay.join(PANEL))
+            .expect("iris bridge panel");
+        let panel = String::from_utf8_lossy(&panel.1);
+        assert!(panel.contains(IRIS_IMPORT));
+        assert!(panel.contains("IconizeTray.Tray.iconizeSource(root.trayItem)"));
+        let preview = files
+            .iter()
+            .find(|(path, _)| *path == roots.overlay.join(PREVIEW))
+            .expect("iris bridge preview");
+        let preview = String::from_utf8_lossy(&preview.1);
+        assert!(preview.contains("IrisTrayIcon {"));
+        assert!(preview.contains("IconizeTray.Tray.iconizeSource(trayEntry.modelData)"));
+
+        // Without a tray overlay being generated in the same publish, a
+        // palette-only plan must not invent the native composition.
+        let files = overlay_files_in(&roots, &config, false).unwrap();
+        let panel = files
+            .iter()
+            .find(|(path, _)| *path == roots.overlay.join(PANEL))
+            .expect("palette bridge panel");
+        assert!(!String::from_utf8_lossy(&panel.1).contains("iconizeSource"));
+    }
+
+    #[test]
+    fn all_targets_off_plan_is_empty_and_creates_no_module() {
+        let dir = TempDir::new("all-off");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        write(
+            &roots.store.join(PANEL),
+            "import QtQuick\nItem { IrisTrayIcon { source: TrayService.getSafeIcon(root.trayItem) } }",
+        );
+        let config = config_with(serde_json::json!({}));
+        assert!(overlay_files_in(&roots, &config, false).unwrap().is_empty());
+        assert!(!install_in(&roots, &config, true).unwrap());
+        assert!(!roots.overlay.join("IconizePalette").exists());
+        assert!(!roots.live.join("IconizePalette").exists());
+
+        // Native tray generation still composes the iris bridge, as in
+        // Python tray._overlay_changes, but that alone needs no palette
+        // module or shader.
+        let files = overlay_files_in(&roots, &config, true).unwrap();
+        assert!(files
+            .iter()
+            .any(|(path, _)| *path == roots.overlay.join(PANEL)));
+        assert!(files
+            .iter()
+            .all(|(path, _)| !path.starts_with(roots.overlay.join("IconizePalette"))));
+    }
+
+    #[test]
+    fn heal_restores_qsb_for_present_module_when_targets_off() {
+        let dir = TempDir::new("heal-module");
+        let roots = roots(&dir);
+        write(
+            &roots.overlay.join("IconizePalette/Palette.qml"),
+            PALETTE_QML,
+        );
+        let config = config_with(serde_json::json!({}));
+        let files = overlay_files_in(&roots, &config, false).unwrap();
+        let qsb = files
+            .iter()
+            .find(|(path, _)| *path == roots.overlay.join("IconizePalette/palette.frag.qsb"))
+            .expect("planned qsb");
+        assert_eq!(qsb.1.as_slice(), PALETTE_QSB);
+        assert!(install_in(&roots, &config, true).unwrap());
+        assert_eq!(
+            fs::read(roots.overlay.join("IconizePalette/palette.frag.qsb"))
+                .unwrap()
+                .as_slice(),
+            PALETTE_QSB
+        );
+        assert_eq!(
+            fs::read(roots.live.join("IconizePalette/palette.frag.qsb"))
+                .unwrap()
+                .as_slice(),
+            PALETTE_QSB
+        );
+        assert!(!install_in(&roots, &config, true).unwrap());
+    }
+
+    #[test]
+    fn heal_restores_module_for_legacy_import_when_targets_off() {
+        let dir = TempDir::new("heal-legacy");
+        let roots = roots(&dir);
+        write(
+            &roots.live.join(DOCK),
+            &format!("import QtQuick\n{IMPORT}Item {{}}\n"),
+        );
+        let config = config_with(serde_json::json!({}));
+        assert!(install_in(&roots, &config, true).unwrap());
+        assert_eq!(
+            fs::read(roots.overlay.join("IconizePalette/palette.frag.qsb"))
+                .unwrap()
+                .as_slice(),
+            PALETTE_QSB
+        );
+    }
+
+    #[test]
+    fn manual_overlay_file_is_a_conflict() {
+        let dir = TempDir::new("conflict");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        let manual = "import QtQuick\n// custom user fork\nIconImage {}";
+        write(&roots.overlay.join(TRAY), manual);
+        let config = config_with(serde_json::json!({"tray": true}));
+        let error = overlay_files_in(&roots, &config, false).unwrap_err();
+        assert!(error.to_string().contains("пользовательский"));
+        assert_eq!(roots.read(&roots.overlay.join(TRAY)), manual);
+    }
+
+    #[test]
+    fn heal_restores_module_and_skips_missing_targets() {
+        let dir = TempDir::new("heal");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        // A broken wallpaper file must never panic heal.
+        write(&roots.cache_home.join("ryoku/colors.json"), "{");
+        assert_eq!(
+            wallpaper_accent_at(&roots.cache_home.join("ryoku/colors.json")),
+            None
+        );
+        let config = config_with(serde_json::json!({"tray": true, "panel": true}));
+        assert!(install_in(&roots, &config, true).unwrap());
+        for root in [&roots.live, &roots.overlay] {
+            for name in ["palette.frag.qsb", "Palette.qml", "Colorize.qml", "qmldir"] {
+                assert!(root.join("IconizePalette").join(name).is_file(), "{name}");
+            }
+            assert!(root.join(TRAY).is_file());
+            assert!(!root.join(PANEL).exists());
+        }
+        assert!(!install_in(&roots, &config, true).unwrap());
+    }
+
+    #[test]
+    fn install_is_idempotent_and_wallpaper_only_replaces_first() {
+        let dir = TempDir::new("install");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        let config = config_with(serde_json::json!({"tray": true}));
+        assert!(install_in(&roots, &config, false).unwrap());
+        assert!(!install_in(&roots, &config, false).unwrap());
+        assert!(available_in(&roots, "tray"));
+        assert!(!available_in(&roots, "panel"));
+
+        let manual = vec!["#DC8ADD".to_owned(), "#FFFFFF".to_owned()];
+        assert_eq!(
+            effective_colors(&manual, true, Some("#aabb99")),
+            vec!["#AABB99", "#FFFFFF"]
+        );
+        assert_eq!(effective_colors(&manual, false, Some("#AABB99")), manual);
+        assert_eq!(effective_colors(&manual, true, Some("broken")), manual);
+    }
+
+    fn sample_state() -> PaletteState {
+        PaletteState {
+            colors: vec![
+                "#aabbcc".to_owned(),
+                "#112233".to_owned(),
+                "#ffffff".to_owned(),
+            ],
+            discrete: true,
+            wallpaper: true,
+            dock: false,
+            tray: true,
+            panel: false,
+        }
+    }
+
+    fn test_paths(dir: &TempDir) -> Paths {
+        Paths {
+            config: dir.0.join("config/iconize/config.json"),
+            data: dir.0.join("data/iconize"),
+            icons: dir.0.join("data/iconize/icons"),
+            cache: dir.0.join("cache/iconize/downloads"),
+            user_apps: dir.0.join("data/applications"),
+            search_dirs: Vec::new(),
+            theme_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn presets_are_nonempty_with_valid_colors() {
+        assert!(!PRESETS.is_empty());
+        let names: BTreeSet<&str> = PRESETS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), PRESETS.len());
+        for (name, preset) in PRESETS {
+            assert!(!name.is_empty());
+            let owned: Vec<String> = preset.iter().map(|c| (*c).to_owned()).collect();
+            assert_eq!(normalized_colors(&owned).unwrap(), owned, "{name}");
+        }
+    }
+
+    #[test]
+    fn apply_round_trip_preserves_unknown_fields() {
+        let dir = TempDir::new("apply-round-trip");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        let config_path = dir.0.join("config/iconize/config.json");
+        write(
+            &config_path,
+            &serde_json::json!({
+                "overrides": {},
+                "futureRoot": {"keep": 1},
+                "palette": {"colors": ["#000000", "#FFFFFF"], "custom": "keep"}
+            })
+            .to_string(),
+        );
+        assert!(apply_in(&roots, &config_path, &sample_state()).unwrap());
+        let loaded = Config::load_from(&config_path).unwrap();
+        let expected = PaletteState {
+            colors: vec![
+                "#AABBCC".to_owned(),
+                "#112233".to_owned(),
+                "#FFFFFF".to_owned(),
+            ],
+            ..sample_state()
+        };
+        assert_eq!(palette_state(&loaded), expected);
+        assert_eq!(
+            loaded.value("futureRoot"),
+            Some(&serde_json::json!({"keep": 1}))
+        );
+        assert_eq!(
+            palette_section(&loaded).unwrap()["custom"],
+            serde_json::json!("keep")
+        );
+    }
+
+    #[test]
+    fn public_apply_and_current_state_round_trip() {
+        let dir = TempDir::new("apply-public");
+        let paths = test_paths(&dir);
+        write(
+            &paths.config,
+            &serde_json::json!({"overrides": {}, "futureRoot": true}).to_string(),
+        );
+        // All targets off keeps this independent of the host shell tree:
+        // the plan is empty and no module is created.
+        let requested = PaletteState {
+            tray: false,
+            ..sample_state()
+        };
+        assert!(!apply(&paths, &requested).unwrap());
+        let expected = PaletteState {
+            colors: vec![
+                "#AABBCC".to_owned(),
+                "#112233".to_owned(),
+                "#FFFFFF".to_owned(),
+            ],
+            ..requested.clone()
+        };
+        assert_eq!(current_state(&paths).unwrap(), expected);
+        let loaded = Config::load_from(&paths.config).unwrap();
+        assert_eq!(loaded.value("futureRoot"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn apply_rejects_invalid_colors_without_overwriting() {
+        let dir = TempDir::new("apply-invalid");
+        let roots = roots(&dir);
+        let config_path = dir.0.join("config/iconize/config.json");
+        write(
+            &config_path,
+            &serde_json::json!({
+                "overrides": {},
+                "palette": {"colors": ["#112233", "#FFFFFF"], "tray": false}
+            })
+            .to_string(),
+        );
+        let before = fs::read_to_string(&config_path).unwrap();
+        let invalid = [
+            vec!["#112233".to_owned()],
+            vec!["#112233".to_owned(), "blue".to_owned()],
+            vec!["112233".to_owned(), "#FFFFFF".to_owned()],
+            vec!["#112233".to_owned(); 6],
+        ];
+        for colors in invalid {
+            let requested = PaletteState {
+                colors,
+                tray: false,
+                ..sample_state()
+            };
+            assert!(apply_in(&roots, &config_path, &requested).is_err());
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), before);
+        }
+        let loaded = Config::load_from(&config_path).unwrap();
+        assert_eq!(colors(&loaded), vec!["#112233", "#FFFFFF"]);
+    }
+
+    #[test]
+    fn unavailable_target_can_be_kept_or_disabled_but_not_enabled() {
+        let dir = TempDir::new("apply-unavailable");
+        let roots = roots(&dir);
+        let config_path = dir.0.join("config/iconize/config.json");
+        write(
+            &config_path,
+            &serde_json::json!({
+                "overrides": {},
+                "palette": {"colors": ["#112233", "#FFFFFF"], "panel": true}
+            })
+            .to_string(),
+        );
+        assert!(!available_in(&roots, "panel"));
+        let keep = PaletteState {
+            tray: false,
+            panel: true,
+            ..sample_state()
+        };
+        // Already enabled: keeping it and switching it off both work.
+        apply_in(&roots, &config_path, &keep).unwrap();
+        let disable = PaletteState {
+            panel: false,
+            ..keep.clone()
+        };
+        apply_in(&roots, &config_path, &disable).unwrap();
+        // Now enabling it again is a new enable of an unavailable
+        // target: rejected before saving, so it stays off on disk.
+        assert!(apply_in(&roots, &config_path, &keep).is_err());
+        let loaded = Config::load_from(&config_path).unwrap();
+        assert!(!palette_state(&loaded).panel);
+    }
+
+    #[test]
+    fn disabling_all_targets_does_not_create_module() {
+        let dir = TempDir::new("apply-all-off");
+        let roots = roots(&dir);
+        write(&roots.store.join(TRAY), &tray_source());
+        let config_path = dir.0.join("config/iconize/config.json");
+        write(
+            &config_path,
+            &serde_json::json!({
+                "overrides": {},
+                "palette": {"colors": ["#112233", "#FFFFFF"], "tray": true}
+            })
+            .to_string(),
+        );
+        let requested = PaletteState {
+            dock: false,
+            tray: false,
+            panel: false,
+            ..sample_state()
+        };
+        assert!(!apply_in(&roots, &config_path, &requested).unwrap());
+        assert!(!roots.overlay.join("IconizePalette").exists());
+        assert!(!roots.live.join("IconizePalette").exists());
+        let loaded = Config::load_from(&config_path).unwrap();
+        let state = palette_state(&loaded);
+        assert!(!state.dock && !state.tray && !state.panel);
+    }
+}

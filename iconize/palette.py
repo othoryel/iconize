@@ -1,5 +1,6 @@
 """Non-destructive final-pass colour mapping for Ryoku's tray and dock."""
 import json
+import os
 from pathlib import Path
 import re
 
@@ -15,10 +16,33 @@ TRAY = 'inir/modules/iris/components/IrisTrayIcon.qml'
 PANEL = 'inir/modules/iris/components/IrisBubbleFace.qml'
 PREVIEW = 'inir/modules/iris/preview/IrisGroupPreview.qml'
 DOCK = 'shell/modules/bar/barstyles/python/dock/Dock.qml'
+SHIMA = 'inir/modules/iris/dock/IrisDock.qml'
+SHIMA_SURFACE = 'inir/modules/iris/dock/IrisDockSurface.qml'
+TRAY_STRIP = 'inir/modules/iris/components/IrisTrayStrip.qml'
+TRAY_SCENE = 'inir/modules/iris/preview/scenes/TrayScene.qml'
+DOCK_SCENE = 'inir/modules/iris/preview/scenes/DockScene.qml'
+NATIVE_DOCK = 'shell/modules/dock/DockItem.qml'
+# Image delegates in Ryoku's built-in styles. Match the app image, leaving
+# attention dots, hover plates, window captures and menu actions alone.
+TRAY_IMAGES = {
+    'shell/modules/bar/framebars/widgets/RailTray.qml': 'source: root.itemSource(cell.modelData)',
+    'shell/subshells/kairos/qml/components/TrayFlyout.qml': 'source: flyout.iconSource(trayIcon.modelData)',
+    'shell/subshells/orpheus/qml/modules/Tray.qml': 'source: trayItem.modelData.iconPath',
+    'shell/subshells/orpheus/qml/cards/TrayCard.qml': 'source: overflowRow.source',
+}
+DOCK_IMAGES = {
+    'shell/modules/dock/DockBand.qml': 'sourceSize.width: Math.round(band.iconSize * 1.3)',
+    'shell/modules/bar/popouts/DockPreviewPopout.qml': 'source: root.appIcon',
+}
+SURFACES = {
+    'dock': (SHIMA, NATIVE_DOCK, DOCK, *DOCK_IMAGES),
+    'tray': (TRAY, *TRAY_IMAGES),
+    'panel': (PANEL,),
+}
 TARGETS = {
     'dock': ('Док', DOCK),
     'tray': ('Трей', TRAY),
-    'panel': ('Виджеты Iris', PANEL),
+    'panel': ('Виджеты панели', PANEL),
 }
 IMPORT = 'import IconizePalette as Iconize\n'
 DOCK_LAYER = 'layer.enabled: Iconize.Palette.dockEnabled'
@@ -189,8 +213,73 @@ def _patch_panel(path, text, installed):
     return _replace(text, PANEL_ANCHOR, PANEL_ANCHOR + '\n' + PANEL_LAYER, path)
 
 
-def _patch(path):
-    text = path.read_text()
+def _layer(text, anchor, key, *, multiple=False):
+    """Add a layer to the item with this binding, never to its background."""
+    def insert(match):
+        sep = '\n' + match[1]
+        return sep.join([match[0], f'layer.enabled: Iconize.Palette.{key}Enabled && visible',
+                         'layer.smooth: true', 'layer.textureSize: ' + LAYER_SIZE, DOCK_EFFECT])
+
+    result, count = re.subn(r'^( +)' + re.escape(anchor) + '$', insert, text, flags=re.MULTILINE)
+    if count != 1 and not (count > 1 and multiple):
+        raise ValueError(f'Не найден элемент Ryoku «{anchor}»')
+    return result
+
+
+def _patch_shima(path, text):
+    # All normal, running, menu and preview images bind to the same lookup.
+    # The zoomed image inherits the regular image's *source*, not its pixels.
+    if path.name == 'IrisDock.qml':
+        text = _layer(text, 'id: appIcon', 'dock')
+        if 'id: launcherGlyph' in text:
+            text = _layer(text, 'id: launcherGlyph', 'dock')
+        if 'id: largeIcon' in text:
+            # Keep Shima's existing oversampled mipmap when zooming. A second
+            # texture or a second layer.enabled binding would break this item.
+            old = 'layer.enabled: root.magnify'
+            new = '''layer.enabled: root.magnify
+                                        layer.effect: Iconize.Palette.dockEnabled ? iconizeZoom : null
+                                        Component { id: iconizeZoom; Iconize.Colorize {} }'''
+            text = _replace(text, old, new, path)
+        menu = 'icon: IrisPieces.appIcon(menu.app?.appId ?? "")'
+        if menu in text:
+            text = _layer(text, menu, 'dock', multiple=True)
+    else:
+        text = _layer(text, 'visible: dockIcon.modelData.launcher !== true', 'dock')
+        text = _layer(text, 'visible: dockIcon.modelData.launcher === true', 'dock')
+    return re.sub(r'IrisPieces\.appIcon\(([^()\n]+)\)',
+                  r'(Iconize.Palette.dockIcon(\1) || IrisPieces.appIcon(\1))', text)
+
+
+def _patch_native_dock(path, text):
+    # Ryoku's Seal design already has a silhouette effect. Restore both the
+    # condition and the original MultiEffect whenever the palette is off.
+    old = 'layer.enabled: item.band.style === "seal" && item.count === 0'
+    if old in text:
+        text = _replace(text, old, DOCK_LAYER + ' || (' + old.split(': ', 1)[1] + ')', path)
+        pattern = r'^( +)layer.effect: (MultiEffect \{[^{}]*\})'
+        def select(match):
+            sep = '\n' + match[1]
+            return sep.join([match[1] + 'layer.smooth: true',
+                             'layer.textureSize: Iconize.Palette.dockEnabled ? ' + LAYER_SIZE + ' : Qt.size(0, 0)',
+                             'layer.effect: Iconize.Palette.dockEnabled ? iconizeDock : iconizeSeal',
+                             'Component { id: iconizeDock; Iconize.Colorize {} }',
+                             'Component { id: iconizeSeal; ' + match[2] + ' }'])
+        text, count = re.subn(pattern, select, text, flags=re.MULTILINE)
+        if count != 1:
+            raise ValueError(f'Версия {path.name} не поддерживается')
+    else:
+        if 'layer.enabled:' in text:
+            raise ValueError(f'Неизвестный эффект в {path.name}')
+        text = _layer(text, 'id: dockIcon', 'dock')
+    text = _layer(text, 'visible: !dockIcon.visible', 'dock')
+    return _replace(text, 'source: Dock.iconFor(item.className)',
+                    'source: Iconize.Palette.dockSource(item.className) || Dock.iconFor(item.className)', path)
+
+
+def _patch(path, text=None):
+    if text is None:
+        text = path.read_text()
     installed = IMPORT in text
     if not installed:
         text = _replace(text, 'import QtQuick\n', 'import QtQuick\n' + IMPORT, path)
@@ -200,6 +289,21 @@ def _patch(path):
         if installed and text.count(NEW_EFFECT) == 1:
             return text
         return _replace(text, V1_EFFECT if installed else OLD_EFFECT, NEW_EFFECT, path)
+
+    if path.name != 'Dock.qml':
+        if installed:
+            return text
+        if path.name in ('IrisDock.qml', 'DockScene.qml'):
+            return _patch_shima(path, text)
+        if path.name == 'DockItem.qml':
+            return _patch_native_dock(path, text)
+        name = str(path.relative_to(root()))
+        if name in TRAY_IMAGES:
+            text = _layer(text, TRAY_IMAGES[name], 'tray')
+            if 'visible: !overflowIcon.visible' in text:
+                text = _layer(text, 'visible: !overflowIcon.visible', 'tray')
+            return text
+        return _layer(text, DOCK_IMAGES[name], 'dock')
 
     # Upgrade existing layers in place. Never stack a second effect on a layer.
     if installed:
@@ -230,31 +334,204 @@ def _patch(path):
     return text
 
 
-def install(targets):
-    changes = {}
-    for key, (_, name) in TARGETS.items():
-        if targets.get(key):
-            path = root() / name
-            changes[path] = _patch(path)
-    if not changes:
-        return False
-    preview = root() / PREVIEW
-    if targets.get('tray') and preview.is_file():
-        source = preview.read_text()
-        lines = [line.replace('IconImage {', 'IrisTrayIcon {', 1)
-                 if 'TrayService.getSafeIcon(trayEntry.modelData)' in line else line
-                 for line in source.splitlines(keepends=True)]
-        changes[preview] = ''.join(lines)
+def _overlay_root():
+    return root().parent / 'ryoku/user_edits/quickshell'
+
+
+def _store_root():
+    override = os.environ.get('ICONIZE_RYOKU_STORE_QML', '').strip()
+    if override:
+        return Path(override).expanduser()
+    if os.environ.get('ICONIZE_RYOKU_BASE'):
+        return Path(os.environ['ICONIZE_RYOKU_BASE']).expanduser() / 'store/qml'
+    return core._xdg('XDG_STATE_HOME', ('.local', 'state')) / 'ryoku/store/qml'
+
+
+def _fresh_sources(name):
+    base = os.environ.get('ICONIZE_RYOKU_BASE', '').strip()
+    pristine = (Path(base).expanduser() / 'quickshell' if base
+                else Path('/usr/share/ryoku/config/quickshell'))
+    return [_store_root() / name, pristine / name]
+
+
+MODULE_MARKER = '# Generated by Iconize from the Ryoku store'
+
+
+def module_changes(name, local_files):
+    """Expose patched types first in QML_IMPORT_PATH without forking a module.
+
+    Qt resolves a named module from a single qmldir. Forward unchanged types
+    via the stable store symlink so updates still reach them. Same-directory
+    references resolve beside their caller, so callers of patched types must
+    also be listed in local_files.
+    """
+    folder = Path(name).parent
+    descriptor = folder / 'qmldir'
+    source = _store_root() / descriptor
+    if not source.is_file():
+        return {}
+    overlay = _overlay_root() / descriptor
+    if overlay.is_file() and MODULE_MARKER not in overlay.read_text():
+        raise ValueError('Уже есть пользовательский qmldir: ' + str(overlay))
+    local = {Path(path).name for path in local_files if Path(path).parent == folder}
+    # Other user overrides in this module should keep their own bindings.
+    local.update(path.name for path in overlay.parent.glob('*.qml') if path.is_file())
+    lines = []
+    for line in source.read_text().splitlines():
+        # Keep versions, singleton/internal declarations and comments intact.
+        match = re.match(r'^((?:(?:singleton|internal)\s+)?\w+\s+(?:\d+\.\d+\s+)?)([^\s:]+\.(?:qml|js|mjs))(\s*(?:#.*)?)$', line)
+        if match and match[2] not in local:
+            uri = (source.parent / match[2]).absolute().as_uri()
+            line = match[1] + uri + match[3]
+        lines.append(line)
+    text = '\n'.join([*lines, MODULE_MARKER, ''])
+    return {root() / descriptor: text, overlay: text}
+
+
+BRIDGE = '// Iconize: local caller of a patched store type\n'
+
+
+def _source(name):
+    for path in (*_fresh_sources(name), root() / name, _overlay_root() / name):
+        if path.is_file():
+            return path.read_text()
+    return None
+
+
+def available(name):
+    for key, (_, primary) in TARGETS.items():
+        if name == primary:
+            return any(_source(path) is not None for path in SURFACES[key])
+    return _source(name) is not None
+
+
+def _ours(name, text):
+    return (IMPORT in text or tray.IRIS_IMPORT in text or text.startswith(BRIDGE)
+            or (name == PREVIEW and 'IrisTrayIcon {' in text and 'TrayService.getSafeIcon(trayEntry.modelData)' in text))
+
+
+def _add_change(changes, name, text):
+    overlay = _overlay_root() / name
+    if overlay.is_file():
+        previous = overlay.read_text()
+        if previous != text and not _ours(name, previous):
+            raise ValueError('Уже есть пользовательский файл Ryoku: ' + str(overlay))
+    changes[root() / name] = text
+    changes[overlay] = text
+
+
+def _publish_module(overlay_only):
     changed = False
     for filename in ('palette.frag.qsb', 'Palette.qml', 'Colorize.qml', 'qmldir'):
-        source = Path(__file__).with_name('effects') / filename
-        changed |= core._publish(root() / 'IconizePalette' / filename, source.read_bytes())
+        data = (Path(__file__).with_name('effects') / filename).read_bytes()
+        name = Path('IconizePalette') / filename
+        changed |= core._publish(_overlay_root() / name, data)
+        if overlay_only:
+            changed |= not (root() / name).is_file() or (root() / name).read_bytes() != data
+        else:
+            changed |= core._publish(root() / name, data)
+    return changed
+
+
+def _bridge(changes, name):
+    """Keep local imports beside the patched type instead of the original."""
+    if root() / name in changes:
+        return
+    source = _source(name)
+    if source is not None:
+        _add_change(changes, name, BRIDGE + source.removeprefix(BRIDGE))
+
+
+def _changes(targets, *, include_iris_tray=False):
+    changes = {}
+    native = include_iris_tray or 'function iconizeSource(' in tray._read(tray.overlay_path())
+    for key, names in SURFACES.items():
+        for name in names:
+            if include_iris_tray and name not in (PANEL, TRAY):
+                continue
+            # Even a disabled layer with a qmldir remains on the import path.
+            # Keep those overlays in sync with their new store versions too.
+            installed = _overlay_root() / name
+            if not targets.get(key) and not (installed.is_file() and IMPORT in installed.read_text()):
+                continue
+            source = _source(name)
+            if source is not None:
+                _add_change(changes, name, _patch(root() / name, source))
+    if root() / SHIMA in changes:
+        _bridge(changes, SHIMA_SURFACE)
+        scene = _source(DOCK_SCENE)
+        if scene and 'visible: dockIcon.modelData.launcher !== true' in scene:
+            _add_change(changes, DOCK_SCENE, _patch(root() / DOCK_SCENE, scene))
+    if root() / TRAY in changes or native:
+        _bridge(changes, PANEL)
+        for name in (PREVIEW, TRAY_SCENE):
+            source = _source(name)
+            if not source or 'TrayService.getSafeIcon(trayEntry.modelData)' not in source:
+                continue
+            if root() / TRAY not in changes:
+                _bridge(changes, name)
+                continue
+            lines = [line.replace('IconImage {', 'IrisTrayIcon {', 1)
+                     if 'TrayService.getSafeIcon(trayEntry.modelData)' in line else line
+                     for line in source.splitlines(keepends=True)]
+            _add_change(changes, name, BRIDGE + ''.join(lines).removeprefix(BRIDGE))
+    if root() / PANEL in changes:
+        _bridge(changes, TRAY_STRIP)
+    if native:
+        for name in (PANEL, TRAY_STRIP, PREVIEW, TRAY_SCENE):
+            source = changes.get(root() / name, '')
+            if 'TrayService.getSafeIcon(' in source:
+                _add_change(changes, name, tray.patch_iris(source))
+    local = [path.relative_to(root()) for path in changes if path.is_relative_to(root())]
+    for name in {path.parent: path for path in local}.values():
+        changes.update(module_changes(name, local))
+    return changes
+
+
+def install(targets, *, overlay_only=False):
+    """Validate all patches before publishing. Ryoku owns live materialization."""
+    changes = _changes(targets)
+    if not changes:
+        return False
+    changed = _publish_module(overlay_only)
+    if overlay_only:
+        for path in tuple(changes):
+            if path.is_relative_to(root()):
+                expected = changes.pop(path)
+                changed |= not path.is_file() or path.read_text() != expected
     return tray.publish_patches(changes) or changed
 
 
-def apply(value):
+def heal(*, overlay_only=False):
+    config = core.load_config()
+    targets = settings(config)
+    targets['dock'] |= bool(config.get('overrides'))
+    changed = install(targets, overlay_only=overlay_only)
+    # A legacy, inactive module can still import the shared effect.
+    if not changed and any(IMPORT in path.read_text() for names in SURFACES.values()
+                           for name in names for path in (root() / name, _overlay_root() / name)
+                           if path.is_file()):
+        return _publish_module(overlay_only)
+    return changed
+
+
+def ensure_dock():
+    """Install the reactive dock lookup once when replacing an app icon."""
+    if not tray.live_path().is_file() and not os.environ.get('ICONIZE_RYOKU_BASE'):
+        return False
+    if tray.backend() != 'ryoku' or not available(DOCK):
+        return False
+    changed = install({'dock': True}, overlay_only=True)
+    if changed:
+        tray._materialize()
+    return changed
+
+
+def apply(value, *, reload=False):
     config = core.load_config()
     config['palette'] = settings({'palette': value})
-    changed = install(config['palette'])
+    changed = install(config['palette'], overlay_only=reload)
     core.save_config(config)
+    if reload and changed:
+        tray._materialize()
     return changed

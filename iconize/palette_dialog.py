@@ -1,5 +1,7 @@
 """Palette editor with a local preview. Only Apply writes to the shell."""
-from gi.repository import Adw, Gdk, Gtk
+import threading
+
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 from . import core, palette
 from .gui import _column, _label, _sample_frame, _show_frame
@@ -7,13 +9,14 @@ from .gui import _column, _label, _sample_frame, _show_frame
 
 class PaletteDialog(Adw.Dialog):
     def __init__(self, window):
-        super().__init__(title='Палитра иконок', content_width=464, content_height=710)
+        super().__init__(title='Палитра иконок', content_width=532, content_height=700)
         self.window = window
         config = core.load_config()
         current = palette.settings(config)
         self.colors = current['colors']
         view = Adw.ToolbarView()
         self.set_child(view)
+        self.view = view
         header = Adw.HeaderBar(show_end_title_buttons=False)
         cancel = Gtk.Button(label='Отмена')
         cancel.connect('clicked', lambda *_: self.close())
@@ -25,37 +28,54 @@ class PaletteDialog(Adw.Dialog):
         view.add_top_bar(header)
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         view.set_content(scroll)
-        body = _column(16, 20)
+        body = _column(16, 18)
         scroll.set_child(body)
 
         targets = Adw.PreferencesGroup(title='Где применять')
+        self.toggle_all = Gtk.Button(label='Выбрать всё')
+        self.toggle_all.add_css_class('flat')
+        self.toggle_all.connect('clicked', self._toggle_all)
+        targets.set_header_suffix(self.toggle_all)
+        self.available = set()
         self.switches = {}
         for key, (title, path) in palette.TARGETS.items():
             row = Adw.SwitchRow(title=title, active=current[key])
             if key == 'panel':
                 row.set_subtitle('Все текущие и новые виджеты панели')
-            if not (palette.root() / path).is_file():
+            if palette.available(path):
+                self.available.add(key)
+            else:
                 row.set_sensitive(current[key])
-                row.set_subtitle('Не найден модуль Ryoku ' + ('Python' if key == 'dock' else 'Iris'))
+                row.set_subtitle('Не найден модуль оболочки')
             targets.add(row)
             self.switches[key] = row
-        body.append(targets)
+            row.connect('notify::active', self._update_targets)
+        self._update_targets()
 
         section = _column(10)
         source = Adw.PreferencesGroup()
         self.wallpaper = Adw.SwitchRow(title='Акцент от обоев', active=current['wallpaper'])
         self.wallpaper.connect('notify::active', self.update_accent)
         source.add(self.wallpaper)
-        section.append(source)
+
         heading = Gtk.Box(spacing=6)
         title = _label('От теней к свету', ('heading',))
         title.set_hexpand(True)
         heading.append(title)
-        presets = Gtk.MenuButton(label='Наборы')
+        presets = Gtk.MenuButton(label='Готовые палитры')
+        presets.add_css_class('flat')
         menu = Gtk.Popover()
         options = _column(2)
         for label, colors in palette.PRESETS.items():
-            button = Gtk.Button(label=label)
+            button = Gtk.Button()
+            row = Gtk.Box(spacing=10)
+            sample = Gtk.DrawingArea(content_width=78, content_height=16, valign=Gtk.Align.CENTER)
+            sample.set_draw_func(self._draw_strip, colors)
+            sample.add_css_class('palette-strip')
+            sample.set_overflow(Gtk.Overflow.HIDDEN)
+            row.append(sample)
+            row.append(_label(label))
+            button.set_child(row)
             button.add_css_class('flat')
             button.connect('clicked', lambda _, c=colors: (menu.popdown(), self._set_colors(c)))
             options.append(button)
@@ -70,25 +90,33 @@ class PaletteDialog(Adw.Dialog):
         self.remove.connect('clicked', lambda *_: self._set_colors(self.colors[:-1]))
         self.add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text='Добавить цвет')
         self.add.connect('clicked', self._add)
-        self.flip = Gtk.Button(label='⇄', tooltip_text='Развернуть палитру')
+        self.flip = Gtk.Button(icon_name='object-flip-horizontal-symbolic', tooltip_text='Развернуть палитру')
         self.flip.connect('clicked', lambda *_: self._set_colors(self.colors[::-1]))
         for action in (self.remove, self.add, self.flip):
             actions.append(action)
         section.append(actions)
-        mode = Adw.PreferencesGroup()
+        self.strip = Gtk.DrawingArea(content_height=14)
+        self.strip.set_draw_func(self._draw_strip, None)
+        self.strip.add_css_class('palette-strip')
+        self.strip.set_overflow(Gtk.Overflow.HIDDEN)
+        section.append(self.strip)
+        mode = source
         self.discrete = Adw.SwitchRow(title='Только выбранные цвета',
                                       subtitle='Сплошные цвета со сглаженными краями', active=current['discrete'])
         self.discrete.connect('notify::active', self._preview)
         mode.add(self.discrete)
         section.append(mode)
-        body.append(section)
+
 
         preview = _column(8)
-        preview.append(_label('Предпросмотр', ('heading',)))
+
         samples = Gtk.Box(spacing=8, homogeneous=True)
-        samples.add_css_class('editor-group')
+        samples.add_css_class('palette-samples')
+        samples.add_css_class('canvas-dark' if window.dock_dark.get_active() else 'canvas-light')
+        samples.set_margin_bottom(4)
         self.samples = []
         values = [getattr(window, '_current', '')]
+        values.extend(config.get('trayIcons', {}).get('overrides', {}).values())
         values.extend(a.icon for a in window._tray_apps)
         values.extend(config['overrides'].values())
         values.extend(['iconize', 'discord', 'steam', 'folder', 'utilities-terminal'])
@@ -106,11 +134,42 @@ class PaletteDialog(Adw.Dialog):
                 break
         preview.append(samples)
         body.append(preview)
+        body.append(section)
+        body.append(targets)
         self.error = _label('', ('error',))
         self.error.set_wrap(True)
         self.error.set_visible(False)
-        body.append(self.error)
+        error_box = Gtk.Box(margin_start=18, margin_end=18, margin_bottom=8)
+        error_box.append(self.error)
+        view.add_bottom_bar(error_box)
         self._set_colors(self.colors)
+
+    def _update_targets(self, *_):
+        active = all(self.switches[key].get_active() for key in self.available)
+        self.toggle_all.set_sensitive(bool(self.available))
+        self.toggle_all.set_label('Отключить всё' if active and self.available else 'Выбрать всё')
+
+    def _toggle_all(self, *_):
+        enable = not all(self.switches[key].get_active() for key in self.available)
+        for key in self.available:
+            self.switches[key].set_active(enable)
+
+    def _draw_strip(self, _area, cr, width, height, preset):
+        import cairo
+        colors = preset or self._effective()
+        gradient = cairo.LinearGradient(0, 0, width, 0)
+        for i, value in enumerate(colors):
+            color = Gdk.RGBA()
+            color.parse(value)
+            if preset or self.discrete.get_active():
+                cr.set_source_rgb(color.red, color.green, color.blue)
+                cr.rectangle(round(width * i / len(colors)), 0, width / len(colors) + 1, height)
+                cr.fill()
+            else:
+                gradient.add_color_stop_rgb(i / (len(colors) - 1), color.red, color.green, color.blue)
+        if not preset and not self.discrete.get_active():
+            cr.set_source(gradient)
+            cr.paint()
 
     def _effective(self):
         return palette.effective_colors(self.colors, self.wallpaper.get_active(),
@@ -167,6 +226,7 @@ class PaletteDialog(Adw.Dialog):
         self._preview()
 
     def _preview(self, *_):
+        self.strip.queue_draw()
         effect = dict(colors=self._effective(), discrete=self.discrete.get_active())
         for frame, image in self.samples:
             _show_frame(image, frame, effect)
@@ -174,15 +234,28 @@ class PaletteDialog(Adw.Dialog):
     def _apply(self, *_):
         value = {key: row.get_active() for key, row in self.switches.items()}
         value.update(colors=self.colors, discrete=self.discrete.get_active(), wallpaper=self.wallpaper.get_active())
+        self.view.set_sensitive(False)
+        self.error.set_visible(False)
+        self.set_can_close(False)
+        threading.Thread(target=self._save, args=(value,), daemon=True).start()
+
+    def _save(self, value):
         try:
-            changed = palette.apply(value)
-        except (ValueError, OSError) as exc:
-            self.error.set_text(str(exc))
+            palette.apply(value, reload=True)
+        except Exception as exc:
+            GLib.idle_add(self._finished, value, str(exc))
+        else:
+            GLib.idle_add(self._finished, value, '')
+
+    def _finished(self, value, error):
+        self.view.set_sensitive(True)
+        self.set_can_close(True)
+        if error:
+            self.error.set_text(error)
             self.error.set_visible(True)
-            return
+            return False
         self.close()
         self.window.refresh_palette()
-        if changed:
-            self.window.toast('Палитра сохранена. Перезагрузите Ryoku командой ryoku-shell reload')
-        else:
-            self.window.toast('Палитра применена' if any(value[k] for k in palette.TARGETS) else 'Палитра выключена')
+        self.window._update_tray_status()
+        self.window.toast('Палитра применена' if any(value[k] for k in palette.TARGETS) else 'Палитра выключена')
+        return False

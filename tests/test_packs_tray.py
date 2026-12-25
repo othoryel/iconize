@@ -59,19 +59,172 @@ class PacksTest(unittest.TestCase):
 
 
 class TrayTest(unittest.TestCase):
-    def test_install_idempotence_and_reset(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                'XDG_CONFIG_HOME': tmp, 'XDG_DATA_HOME': tmp, 'APP_ICON_SWITCHER_SEARCH_DIRS': tmp}):
-            service = tray.service()
-            service.parent.mkdir(parents=True)
-            original = 'import Quickshell.Io\nSingleton {\n' + tray.ANCHOR + '\n        return "";\n    }\n}\n'
-            service.write_text(original)
-            tray.install()
-            tray.install()
-            self.assertEqual(service.read_text().count(tray.BEGIN), 1)
-            self.assertEqual(service.with_suffix('.qml.before-iconize').read_text(), original)
-            (core.config_path().parents[1] / 'discord.desktop').write_text('[Desktop Entry]\nName=Discord\nIcon=discord\n')
-            core.set_tray('discord', 'custom', 1.0, tray.aliases('discord', 'Discord'))
-            self.assertEqual(core.load_config()['tray'], {'discord': ['discord']})
-            core.reset_tray('discord')
-            self.assertFalse(core.load_config()['tray'])
+    SAMPLE_TRAY = '''pragma Singleton
+
+import QtQuick
+import Quickshell
+import Ryoku.Ui
+import Ryoku.Ui.Singletons
+
+Singleton {
+    id: root
+
+    property var items: []
+
+    function apply(frame) {
+        root.items = frame && Array.isArray(frame.items) ? frame.items : [];
+    }
+}
+'''
+
+    def _setup(self, tmp):
+        root = core.Path(tmp)
+        base_file = root / 'base/quickshell/shell/services/Tray.qml'
+        base_file.parent.mkdir(parents=True)
+        base_file.write_text(self.SAMPLE_TRAY)
+        env = {
+            'XDG_CONFIG_HOME': str(root / 'config'),
+            'XDG_DATA_HOME': str(root / 'data'),
+            'XDG_CACHE_HOME': str(root / 'cache'),
+            'XDG_RUNTIME_DIR': str(root / 'run'),
+            'ICONIZE_RYOKU_BASE': str(root / 'base'),
+            'APP_ICON_SWITCHER_SEARCH_DIRS': str(root / 'data'),
+        }
+        (root / 'run').mkdir()
+        return root, env, base_file
+
+    def test_render_ryoku_tray_hook_is_idempotent(self):
+        rendered = tray.render_ryoku_tray(self.SAMPLE_TRAY)
+        self.assertEqual(rendered.count(tray.BEGIN), 1)
+        self.assertEqual(rendered.count('import Quickshell.Io'), 1)
+        self.assertIn('iconizeApply', rendered)
+        self.assertIn('/iconize/config.json', rendered)
+        self.assertIn('root.items = root.iconizeApply(', rendered)
+        self.assertEqual(tray.render_ryoku_tray(rendered), rendered)
+
+    def test_install_uses_overlay_and_heals_after_base_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env, base_file = self._setup(tmp)
+            with patch.dict(os.environ, env):
+                self.assertEqual(tray.backend(), 'ryoku')
+                self.assertTrue(tray.supported())
+                self.assertTrue(tray.install(reload=False))
+                status = tray.status()
+                overlay = core.Path(status['overlay'])
+                live = core.Path(status['live'])
+                self.assertTrue(overlay.is_file())
+                self.assertEqual(overlay.read_text().count(tray.BEGIN), 1)
+                self.assertFalse(live.exists() and tray.BEGIN in live.read_text())
+                self.assertTrue(status['overlay_installed'])
+                self.assertFalse(status['stale'])
+                self.assertFalse(tray.install(reload=False))
+
+                base_file.write_text(self.SAMPLE_TRAY + '// upstream tray change\n')
+                self.assertTrue(tray.status()['stale'])
+                self.assertTrue(tray.heal(reload=False))
+                healed = overlay.read_text()
+                self.assertIn('// upstream tray change', healed)
+                self.assertEqual(healed.count(tray.BEGIN), 1)
+                self.assertFalse(tray.status()['stale'])
+
+                (core.config_path().parents[1] / 'discord.desktop').write_text(
+                    '[Desktop Entry]\nName=Discord\nIcon=discord\n')
+                core.set_tray('discord', 'custom', 1.0, tray.aliases('discord', 'Discord'))
+                self.assertEqual(core.load_config()['tray'], {'discord': ['discord']})
+                core.reset_tray('discord')
+                self.assertFalse(core.load_config()['tray'])
+
+    def test_manual_overlay_fork_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env, _base_file = self._setup(tmp)
+            with patch.dict(os.environ, env):
+                overlay = core.Path(tray.status()['overlay'])
+                overlay.parent.mkdir(parents=True)
+                overlay.write_text('// manual fork, hands off\n')
+                self.assertTrue(tray.status()['conflict'])
+                with self.assertRaises(ValueError):
+                    tray.install(reload=False)
+                self.assertEqual(overlay.read_text(), '// manual fork, hands off\n')
+
+    def test_heal_restores_palette_module_imported_by_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env, _base_file = self._setup(tmp)
+            dock = root / 'config/quickshell/shell/modules/bar/barstyles/python/dock/Dock.qml'
+            dock.parent.mkdir(parents=True)
+            dock.write_text('import QtQuick\nimport IconizePalette as Iconize\nItem {}\n')
+            with patch.dict(os.environ, env):
+                self.assertTrue(tray.heal(reload=False))
+                module = root / 'config/ryoku/user_edits/quickshell/IconizePalette'
+                self.assertTrue((module / 'Palette.qml').is_file())
+                self.assertTrue((root / 'config/quickshell/IconizePalette/Palette.qml').is_file())
+                self.assertFalse(tray.heal(reload=False))
+
+    def test_generic_sni_capability_and_theme_override(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env, _base_file = self._setup(tmp)
+            with patch.dict(os.environ, env):
+                icon = root / 'steam-custom.png'
+                Image.new('RGBA', (128, 128), (20, 120, 220, 255)).save(icon)
+                config = core.load_config()
+                config['tray'] = {'steam': ['steam']}
+                config['trayIcons'] = {
+                    'overrides': {'steam': str(icon)},
+                    'sources': {'steam': str(icon)},
+                    'scales': {},
+                }
+                core.save_config(config)
+                steam = {'id': 'steam', 'title': 'Steam', 'iconName': 'steam_tray_mono',
+                         'service': ':1.90/org/ayatana/NotificationItem/steam'}
+                discord = {'id': 'discord', 'title': 'Discord', 'iconName': '',
+                           'iconPixmap': True, 'service': ':1.108/StatusNotifierItem'}
+                self.assertEqual(tray.capability(steam), 'theme')
+                self.assertEqual(tray.capability(discord), 'pixmap')
+                paths = tray.publish_theme_overrides([steam, discord], update_cache=False)
+                self.assertTrue(paths)
+                self.assertTrue(all(path.is_file() for path in paths))
+                self.assertTrue(any(path.name == 'steam_tray_mono.png' for path in paths))
+                self.assertFalse(any('discord' in path.name for path in paths))
+                self.assertEqual(tray.publish_theme_overrides([], update_cache=False), [])
+                self.assertFalse(any(path.exists() for path in paths))
+
+    def test_generic_sni_palette_recolors_theme_icon_without_override(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env, _base_file = self._setup(tmp)
+            with patch.dict(os.environ, env):
+                original = root / 'steam_tray_mono.png'
+                image = Image.new('RGBA', (128, 128), (0, 0, 0, 255))
+                for x in range(64, 128):
+                    for y in range(128):
+                        image.putpixel((x, y), (255, 255, 255, 255))
+                image.save(original)
+                config = core.load_config()
+                config['palette'] = {'colors': ['#000000', '#FFFFFF'], 'tray': True, 'discrete': True}
+                core.save_config(config)
+                steam = {'id': 'steam', 'title': 'Steam', 'iconName': 'steam_tray_mono',
+                         'iconPath': str(original),
+                         'service': ':1.90/org/ayatana/NotificationItem/steam'}
+                paths = tray.publish_theme_overrides([steam], update_cache=False)
+                self.assertTrue(paths)
+                with Image.open(paths[0]) as published:
+                    frame = published.convert('RGBA')
+                    self.assertEqual(frame.getpixel((0, 0)), (0, 0, 0, 255))
+                    self.assertEqual(frame.getpixel((frame.width - 1, 0)), (255, 255, 255, 255))
+
+    def test_sni_pixmap_is_decoded_for_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, env, _base_file = self._setup(tmp)
+            with patch.dict(os.environ, env):
+                item = tray._sni_item(':1.108/StatusNotifierItem', {
+                    'Id': 'discord',
+                    'Title': 'Discord',
+                    'IconName': '',
+                    'IconThemePath': '',
+                    'Status': 'Active',
+                    'Category': 'ApplicationStatus',
+                    'IconPixmap': [(2, 1, bytes([255, 255, 0, 0, 255, 0, 0, 255]))],
+                })
+                self.assertEqual(item['id'], 'discord')
+                self.assertEqual(tray.capability(item), 'pixmap')
+                self.assertTrue(core.Path(item['iconPath']).is_file())

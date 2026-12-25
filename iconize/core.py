@@ -157,7 +157,8 @@ def _parse_desktop(path):
         return None
     if fields.get('Hidden', '').lower() == 'true':
         return None
-    if fields.get('NoDisplay', '').lower() == 'true':
+    # A launcher can hide from the app menu while still representing a dock window.
+    if fields.get('NoDisplay', '').lower() == 'true' and not fields.get('StartupWMClass'):
         return None
     app_id = path.name[:-len('.desktop')] if path.name.endswith('.desktop') else path.name
     name = fields.get('Name') or app_id
@@ -187,6 +188,11 @@ def list_apps():
                 entries[key].icon = app.icon
             else:
                 entries[key] = app
+            if app.managed:
+                # The user launcher may be the only original, as with AppImages.
+                original = _parse_desktop(data_dir() / 'desktop-originals' / path.name)
+                if original:
+                    entries[key].original_icon = original.icon
     return sorted(entries.values(), key=lambda a: a.name.lower())
 
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iconize"
-version = "1.0.0"
-description = "Customize Linux desktop icons and Ryoku Iris tray icons."
+version = "1.1.0"
+description = "Customize Linux desktop and tray icons, with update-resilient Ryoku integration."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

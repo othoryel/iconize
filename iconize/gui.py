@@ -8,38 +8,90 @@ import gi
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
-from . import core, palette, providers, tray, library
+from . import core, palette, providers, tray, library, studio
 
 CSS = '''
-/* Follow the desktop palette, including dark and high contrast themes. */
-.sidebar-pane { background: @sidebar_bg_color; color: @sidebar_fg_color; }
-list.navigation-sidebar { background: transparent; padding: 4px 8px; }
-list.navigation-sidebar row { border-radius: 10px; margin: 1px 0; padding: 0; }
-list.navigation-sidebar row:selected { background: color-mix(in srgb, var(--accent-color) 14%, transparent); }
-.custom-mark { color: var(--accent-color); }
+/* Native surfaces follow the system light, dark and high-contrast variants. */
+.studio { font-family: "Inter", "Adwaita Sans", sans-serif; }
+.studio headerbar { background: @window_bg_color; box-shadow: none; }
+.studio-header { border-bottom: 1px solid alpha(currentColor, 0.09); }
+.brand-mark { margin: 0 2px 0 4px; }
+.brand-title { font-size: 1.24em; font-weight: 750; letter-spacing: -0.5px; }
+.studio-tabs { padding: 3px; border-radius: 11px; background: alpha(currentColor, 0.065); }
+.studio-tabs button { background: transparent; padding: 5px 16px; border-radius: 8px; min-height: 22px; box-shadow: none; }
+.studio-tabs button:hover { background: alpha(currentColor, 0.055); }
+.studio-tabs button:checked { background: color-mix(in srgb, var(--accent-color) 20%, @window_bg_color); color: var(--accent-color); box-shadow: 0 1px 3px alpha(black, 0.1); }
+.sidebar-pane { background: @sidebar_bg_color; color: @sidebar_fg_color; border-right: 1px solid alpha(currentColor, 0.08); }
+list.navigation-sidebar { background: transparent; padding: 0 8px; }
+list.navigation-sidebar row { border-radius: 10px; margin: 1px 0; padding: 0; transition: background 140ms ease; }
+list.navigation-sidebar row:hover { background: alpha(currentColor, 0.05); }
+list.navigation-sidebar row:selected { background: color-mix(in srgb, var(--accent-color) 16%, transparent); }
+.catalog-count { font-size: 0.88em; font-feature-settings: "tnum"; opacity: 0.75; }
+.app-name { font-weight: 600; }
+.app-caption { opacity: 0.65; font-size: 0.83em; }
 .editor-group {
   background: @card_bg_color;
   color: @card_fg_color;
-  border-radius: 16px;
-  border: 1px solid alpha(currentColor, 0.10);
+  border-radius: 14px;
+  border: 1px solid alpha(currentColor, 0.09);
+  box-shadow: 0 1px 2px alpha(black, 0.04);
 }
-.preview {
+.canvas { border-radius: 18px; border: 1px solid alpha(currentColor, 0.10); }
+.canvas-dark { background: #22232b; color: #f0eff7; }
+.canvas-light { background: #f2f2f7; color: #272731; }
+.canvas image.art { -gtk-icon-shadow: 0 5px 8px alpha(black, 0.10); }
+.canvas .sample-title { font-size: 0.92em; font-weight: 600; }
+.canvas .canvas-action { min-height: 22px; min-width: 22px; padding: 4px; color: inherit; }
+.canvas .canvas-action:hover { background: alpha(currentColor, 0.10); }
+.preview-arrow { opacity: 0.50; }
+.scale-value { font-feature-settings: "tnum"; font-weight: 650; color: var(--accent-color); }
+.studio-title { font-size: 1.72em; font-weight: 750; letter-spacing: -0.6px; }
+.studio-heading { font-size: 1.05em; font-weight: 650; }
+.studio-source button { min-height: 26px; }
+.studio-source entry { min-height: 36px; }
+.dock-preview image { padding: 4px; border: 1px solid transparent; border-radius: 12px; }
+.dock-preview image.active-sample { background: alpha(currentColor, 0.09); border-color: alpha(currentColor, 0.24); }
+.dock-preview { padding: 6px 9px; border-radius: 18px; box-shadow: 0 3px 12px alpha(black, 0.10); }
+.palette-strip { border-radius: 9px; }
+.palette-samples { padding: 8px 14px; border-radius: 14px; }
+button.icon-card {
+  border-radius: 12px; padding: 12px 6px;
   background: alpha(currentColor, 0.035);
-  border-bottom: 1px solid alpha(currentColor, 0.08);
-  border-radius: 16px 16px 0 0;
-  padding: 12px 0 16px;
+  border: 1px solid alpha(currentColor, 0.06);
+  transition: background 140ms ease, border-color 140ms ease;
 }
-.preview-arrow { opacity: 0.45; }
-.scale-value { font-feature-settings: "tnum"; font-weight: 600; }
-button.icon-card { border-radius: 12px; padding: 10px 4px; background: @card_bg_color; }
-button.icon-card:hover { background: color-mix(in srgb, var(--accent-color) 8%, transparent); }
-button.icon-card.picked { box-shadow: inset 0 0 0 2px var(--accent-color); }
-.provider-badge { opacity: 0.72; font-size: 0.9em; }
-.dock-preview { padding: 14px; border-radius: 16px; }
-.dock-dark { background: #202126; }
-.dock-light { background: #eeeeef; }
+button.icon-card:hover { background: color-mix(in srgb, var(--accent-color) 10%, transparent); }
+button.icon-card.picked {
+  background: color-mix(in srgb, var(--accent-color) 14%, transparent);
+  border-color: var(--accent-color);
+}
+.provider-badge { opacity: 0.7; font-size: 0.85em; background: alpha(currentColor, 0.05); border-radius: 5px; padding: 1px 6px; }
+
+.library-nav button { padding: 8px 2px; border-radius: 8px; }
+.library-nav button:hover { background: alpha(currentColor, 0.06); }
+.library-card { padding: 14px; }
+.library-card .pack-art { padding: 6px 0; }
+.preview-panel { padding: 14px; }
+.section-title { font-weight: 700; letter-spacing: 0; }
+button.pill { padding: 8px 18px; border-radius: 8px; font-weight: 600; }
+.action-bar { background: @window_bg_color; }
+statuspage.compact > scrolledwindow > viewport > clamp > box > .icon { -gtk-icon-size: 64px; }
+statuspage.compact { padding: 12px; }
+button.chip { border-radius: 8px; padding: 4px 12px; min-height: 0; }
+button.chip:checked { background: var(--accent-bg-color); color: var(--accent-fg-color); }
+
+.dock-dark { background: #353640; color: #ffffff; }
+.dock-light { background: white; color: #141418; }
+button, entry { border-radius: 8px; }
+.status-pill { padding: 4px 8px; }
+.status-pill button { padding: 2px; min-height: 0; }
+.status-pill image.success { color: var(--success-color); }
+.status-pill image.warning { color: var(--warning-color); }
+.mono { font-family: monospace; }
+.custom-badge { color: var(--accent-color); background: color-mix(in srgb, var(--accent-color) 13%, transparent); border-radius: 5px; padding: 2px 7px; font-size: 0.8em; font-weight: 600; }
+.warn-badge { opacity: 0.75; background: alpha(currentColor, 0.07); border-radius: 5px; padding: 2px 7px; font-size: 0.8em; }
 '''
 
 
@@ -117,7 +169,7 @@ def _column(spacing=12, margin=0):
                    margin_start=margin, margin_end=margin, margin_top=margin, margin_bottom=margin)
 
 
-PREVIEW_SIZE = 136
+PREVIEW_SIZE = 160
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -125,13 +177,21 @@ class MainWindow(Adw.ApplicationWindow):
         super().__init__(application=app)
         _load_css()
         self.set_title('Iconize')
-        self.set_default_size(1000, 740)
+        self.add_css_class('studio')
+        self.set_default_size(1120, 820)
+        self.set_size_request(520, 460)
+        self._pins = studio.pins()
+        self._neighbours = {}
+        self._dock_cache = {}
+        self._source_frame = None
+        self._desktops = {}
         self.selected = None
         self.query = ''
         self._tray_stop = None
         self._pending_tray = None
         self._tray_apps = []
         self._tray_status = ''
+        self._tray_backend = tray.backend()
         self.connect('close-request', self._stop_tray)
         self._refreshing = False
         self._preview_timer = None
@@ -154,7 +214,32 @@ class MainWindow(Adw.ApplicationWindow):
         self.toast_overlay.set_child(toolbar)
 
         header = Adw.HeaderBar()
-        header.set_title_widget(Adw.WindowTitle(title='Iconize'))
+        header.add_css_class('studio-header')
+        self.sidebar_toggle = Gtk.ToggleButton(icon_name='sidebar-show-symbolic',
+                                               tooltip_text='Список приложений', active=True)
+        self.sidebar_toggle.add_css_class('flat')
+        header.pack_start(self.sidebar_toggle)
+        brand = Gtk.Box(spacing=7)
+        logo = Path(__file__).resolve().parents[1] / 'data/iconize.png'
+        mark = icon_widget(str(logo) if logo.is_file() else 'iconize', 30)
+        mark.add_css_class('brand-mark')
+        brand.append(mark)
+        brand.append(_label('Iconize', ('brand-title',)))
+        header.pack_start(brand)
+        self.tabs = Gtk.Box(homogeneous=True, valign=Gtk.Align.CENTER)
+        self.tabs.add_css_class('studio-tabs')
+        self.dock_tab = Gtk.ToggleButton(active=True)
+        self.use_tray = Gtk.ToggleButton()
+        self.use_tray.set_group(self.dock_tab)
+        for tab, label, icon, shortcut in [
+                (self.dock_tab, 'Док', 'view-grid-symbolic', 'Ctrl+1'),
+                (self.use_tray, 'Трей', 'view-more-horizontal-symbolic', 'Ctrl+2')]:
+            tab.set_child(Adw.ButtonContent(label=label, icon_name=icon))
+            tab.set_tooltip_text(label + ' · ' + shortcut)
+            self.tabs.append(tab)
+        self.use_tray.set_sensitive(tray.supported())
+        self.use_tray.connect('toggled', self._switch_target)
+        header.set_title_widget(self.tabs)
         self.menu = Gtk.MenuButton(icon_name='open-menu-symbolic', tooltip_text='Действия')
         popover = Gtk.Popover()
         actions = _column(4)
@@ -166,24 +251,41 @@ class MainWindow(Adw.ApplicationWindow):
         popover.set_child(actions)
         self.menu.set_popover(popover)
         header.pack_end(self.menu)
-        self.palette_btn = Gtk.Button(label='Палитра')
-        self.palette_btn.set_tooltip_text('Цвета дока, трея и виджетов Iris')
+        self.palette_btn = Gtk.Button()
+        self.palette_btn.add_css_class('flat')
+        palette_title = Gtk.Box(spacing=7)
+        self.palette_mark = Gtk.DrawingArea(content_width=36, content_height=16, valign=Gtk.Align.CENTER)
+        self.palette_mark.set_draw_func(self._draw_palette)
+        palette_title.append(self.palette_mark)
+        self.palette_text = _label('Палитра', ('heading',))
+        palette_title.append(self.palette_text)
+        self.palette_btn.set_child(palette_title)
+        self.palette_btn.set_tooltip_text('Цвета дока, трея и панели')
         self.palette_btn.connect('clicked', self.on_palette)
         header.pack_end(self.palette_btn)
-        collections = Gtk.Button(label='Наборы')
-        collections.connect('clicked', lambda *_: self.open_library('packs'))
-        header.pack_start(collections)
-        for title, page in [('Несколько приложений…', 'batch'), ('История…', 'history'), ('Избранное…', 'favorites')]:
-            button = Gtk.Button(label=title)
-            button.connect('clicked', lambda b, p=page: (popover.popdown(), self.open_library(p)))
-            actions.append(button)
         toolbar.add_top_bar(header)
 
-        main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        toolbar.set_content(main)
-        main.append(self._build_sidebar())
-        main.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        main.append(self._build_content())
+        self.split = Adw.OverlaySplitView(min_sidebar_width=264, max_sidebar_width=286,
+                                          sidebar_width_fraction=0.265)
+        self.split.set_sidebar(self._build_sidebar())
+        self.split.set_content(self._build_content())
+        self.split.bind_property('show-sidebar', self.sidebar_toggle, 'active',
+                                 GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        toolbar.set_content(self.split)
+        compact = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 845px'))
+        compact.add_setter(self.split, 'collapsed', True)
+        compact.add_setter(brand, 'visible', False)
+        compact.add_setter(self.palette_text, 'visible', False)
+        self.add_breakpoint(compact)
+        self.split.connect('notify::collapsed', lambda view, _: view.set_show_sidebar(not view.get_collapsed()))
+        try:
+            self._pin_monitor = Gio.File.new_for_path(str(studio.pin_path())).monitor_file(
+                Gio.FileMonitorFlags.NONE, None)
+        except GLib.Error:
+            self._pin_monitor = None
+        else:
+            self._pin_monitor.connect('changed', self._pins_changed)
+            self.connect('close-request', lambda *_: (self._pin_monitor.cancel(), False)[1])
         try:
             file = Gio.File.new_for_path(str(palette.wallpaper_path()))
             self._accent_monitor = file.monitor_file(Gio.FileMonitorFlags.NONE, None)
@@ -193,42 +295,44 @@ class MainWindow(Adw.ApplicationWindow):
             self._accent_monitor.connect('changed', self._accent_changed)
             self.connect('close-request', self._stop_monitor)
         self.wallpaper_accent = palette.wallpaper_accent()
+        keys = Gtk.EventControllerKey()
+        keys.connect('key-pressed', self._on_key_pressed)
+        self.add_controller(keys)
         self.refresh()
+        self._update_tray_status()
 
     # -- layout -------------------------------------------------------------
 
     def _build_sidebar(self):
         sidebar = _column(6)
         sidebar.add_css_class('sidebar-pane')
-        sidebar.set_hexpand(False)
-        sidebar.set_size_request(284, -1)
-        heading = Gtk.Box(spacing=8, margin_start=18, margin_end=18, margin_top=14)
-        title = _label('Приложения', ('title-3',))
-        title.set_hexpand(True)
-        heading.append(title)
-        self.count_label = _label('', ('dim-label',))
-        heading.append(self.count_label)
-        sidebar.append(heading)
-        self.app_heading = title
-        tabs = Gtk.Box(homogeneous=True, hexpand=True)
-        tabs.add_css_class('linked')
-        dock = Gtk.ToggleButton(label='Док', active=True)
-        self.use_tray = Gtk.ToggleButton(label='Трей')
-        self.use_tray.set_group(dock)
-        tabs.append(dock)
-        tabs.append(self.use_tray)
-        self.tabs = tabs
-        tabs.set_margin_start(14)
-        tabs.set_margin_end(14)
-        tabs.set_margin_top(6)
-        self.use_tray.set_sensitive(tray.supported())
-        self.use_tray.set_tooltip_text('Значки запущенных приложений в Ryoku Iris')
-        self.use_tray.connect('toggled', self._switch_target)
-        sidebar.append(tabs)
-        self.search = Gtk.SearchEntry(placeholder_text='Поиск приложений…',
-                                      margin_start=14, margin_end=14, margin_top=6)
+        self.search = Gtk.SearchEntry(placeholder_text='Найти приложение',
+                                      margin_start=14, margin_end=14, margin_top=16)
         self.search.connect('search-changed', self.on_search)
         sidebar.append(self.search)
+        heading = Gtk.Box(spacing=7, margin_start=18, margin_end=12, margin_top=4)
+        self.app_heading = _label('Приложения', ('heading',))
+        heading.append(self.app_heading)
+        self.count_label = _label('', ('catalog-count',))
+        self.count_label.set_hexpand(True)
+        heading.append(self.count_label)
+        self.custom_only = Gtk.ToggleButton(icon_name='view-filter-symbolic', tooltip_text='Только свои')
+        self.custom_only.connect('toggled', lambda *_: self.refresh())
+        self.custom_only.add_css_class('flat')
+        heading.append(self.custom_only)
+        sidebar.append(heading)
+        status_box = Gtk.Box(spacing=6, margin_start=14, margin_end=14, margin_top=8)
+        status_box.add_css_class('status-pill')
+        self.status_icon = Gtk.Image(pixel_size=14)
+        status_box.append(self.status_icon)
+        self.tray_status_label = _label('Трей…', ('caption',), ellipsize=True, max_chars=30)
+        self.tray_status_label.set_hexpand(True)
+        self.tray_status_label.set_valign(Gtk.Align.CENTER)
+        status_box.append(self.tray_status_label)
+        self.repair_btn = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Починить интеграцию трея')
+        self.repair_btn.add_css_class('flat')
+        self.repair_btn.connect('clicked', self.on_repair_tray)
+        status_box.append(self.repair_btn)
         scrolled = Gtk.ScrolledWindow(vexpand=True)
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
@@ -237,13 +341,30 @@ class MainWindow(Adw.ApplicationWindow):
         self.listbox.connect('row-selected', self.on_row_selected)
         scrolled.set_child(self.listbox)
         sidebar.append(scrolled)
+        sidebar.append(Gtk.Separator())
+        sidebar.append(status_box)
+        navigation = Gtk.Box(homogeneous=True, spacing=4, margin_start=8, margin_end=8, margin_top=6, margin_bottom=8)
+        navigation.add_css_class('library-nav')
+        for title, icon, page in [('Наборы', 'folder-pictures-symbolic', 'packs'),
+                                  ('Избранное', 'starred-symbolic', 'favorites'),
+                                  ('История', 'document-open-recent-symbolic', 'history'),
+                                  ('Массово', 'edit-select-all-symbolic', 'batch')]:
+            button = Gtk.Button(tooltip_text={'batch': 'Массовое изменение'}.get(page, title))
+            button.add_css_class('flat')
+            tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, halign=Gtk.Align.CENTER)
+            tab.append(Gtk.Image(icon_name=icon, pixel_size=18))
+            tab.append(_label(title, ('caption',), xalign=0.5))
+            button.set_child(tab)
+            button.connect('clicked', lambda _, p=page: self.open_library(p))
+            navigation.append(button)
+        sidebar.append(navigation)
         return sidebar
 
     def _build_content(self):
         self.scrolled = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        clamp = Adw.Clamp(maximum_size=712, tightening_threshold=520)
-        self.stack = Gtk.Stack(vhomogeneous=False)
+        clamp = Adw.Clamp(maximum_size=880, tightening_threshold=660)
+        self.stack = Gtk.Stack(vhomogeneous=False, hhomogeneous=False)
         placeholder = Adw.StatusPage(icon_name='image-x-generic-symbolic', title='Приложения',
                                      description='Нет выбранного приложения')
         self.placeholder = placeholder
@@ -251,60 +372,73 @@ class MainWindow(Adw.ApplicationWindow):
         self.stack.add_named(self._build_editor(), 'editor')
         clamp.set_child(self.stack)
         self.scrolled.set_child(clamp)
-        return self.scrolled
+        # Apply stays visible however small the window is.
+        bar_clamp = Adw.Clamp(maximum_size=880, tightening_threshold=660)
+        bar_clamp.set_child(self.action_bar)
+        self.action_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.action_wrap.add_css_class('action-bar')
+        self.action_wrap.append(bar_clamp)
+        self.action_wrap.set_visible(False)
+        self.stack.connect('notify::visible-child-name',
+                           lambda s, _p: self.action_wrap.set_visible(s.get_visible_child_name() == 'editor'))
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        content.append(self.scrolled)
+        content.append(Gtk.Separator())
+        content.append(self.action_wrap)
+        return content
 
     def _build_editor(self):
-        editor = _column(18, 24)
-        heading = Gtk.Box(spacing=12)
-        title = _column(4)
+        editor = _column(16, 24)
+        heading = Gtk.Box(spacing=8)
+        title = _column(2)
         title.set_hexpand(True)
-        self.name_label = _label('', ('title-1',), ellipsize=True)
-        self.id_label = _label('', ('dim-label',), ellipsize=True)
+        self.name_label = _label('', ('studio-title',), ellipsize=True)
+        self.id_label = _label('', ('dim-label', 'caption', 'mono'), ellipsize=True)
         title.append(self.name_label)
         title.append(self.id_label)
         heading.append(title)
-        self.reset_btn = Gtk.Button(label='Вернуть исходную', valign=Gtk.Align.CENTER)
+        self.export_btn = Gtk.Button(icon_name='document-save-as-symbolic', valign=Gtk.Align.CENTER,
+                                     tooltip_text='Экспортировать результат в PNG · Ctrl+S')
+        self.export_btn.connect('clicked', self.on_export)
+        heading.append(self.export_btn)
+        self.reset_btn = Gtk.Button(valign=Gtk.Align.CENTER)
+        self.reset_btn.set_icon_name('edit-undo-symbolic')
+        self.reset_btn.set_tooltip_text('Вернуть исходную иконку')
         self.reset_btn.connect('clicked', self.on_reset)
         heading.append(self.reset_btn)
         editor.append(heading)
-        group = _column(0)
-        group.add_css_class('editor-group')
-        preview = Gtk.Box(homogeneous=False)
-        preview.add_css_class('preview')
+        self.canvas = group = Gtk.Overlay()
+        group.add_css_class('canvas')
+        self.dots = Gtk.DrawingArea()
+        self.dots.set_draw_func(self._draw_dots)
+        group.set_child(self.dots)
+        surface = _column(14)
+        group.add_overlay(surface)
+        group.set_measure_overlay(surface, True)
+        group.set_overflow(Gtk.Overflow.HIDDEN)
+        preview = Gtk.Box(margin_top=16, margin_start=20, margin_end=20)
         self.current_image = Gtk.Image(pixel_size=PREVIEW_SIZE)
         self.hero_image = Gtk.Image(pixel_size=PREVIEW_SIZE)
-        for image, label in [(self.current_image, 'Сейчас'), (self.hero_image, 'После применения')]:
-            column = _column(4)
+        for image, label in [(self.current_image, 'Сейчас'), (self.hero_image, 'Результат')]:
+            column = _column(6)
             column.set_hexpand(True)
-            tile = Gtk.CenterBox(height_request=PREVIEW_SIZE, width_request=PREVIEW_SIZE)
-            tile.set_center_widget(image)
-            column.append(tile)
-            column.append(_label(label, ('dim-label',), xalign=0.5))
+            image.add_css_class('art')
+            column.append(image)
+            column.append(_label(label, ('sample-title',), xalign=0.5))
             preview.append(column)
             if image is self.current_image:
-                arrow = Gtk.Image(icon_name='go-next-symbolic', pixel_size=20, margin_bottom=22)
+                arrow = Gtk.Image(icon_name='go-next-symbolic', pixel_size=24, margin_bottom=24)
                 arrow.add_css_class('preview-arrow')
                 preview.append(arrow)
-        group.append(preview)
+        surface.append(preview)
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect('drop', self._on_icon_drop)
+        group.add_controller(drop)
 
-        controls = _column(12, 18)
-        controls.append(_label('Источник иконки', ('heading',)))
-        file_row = Gtk.Box(spacing=8)
-        self.icon_entry = Gtk.Entry(placeholder_text='Путь, ссылка или имя из темы', hexpand=True)
-        self.icon_entry.connect('changed', self.on_icon_entry_changed)
-        file_row.append(self.icon_entry)
-        choose_btn = Gtk.Button(label='Выбрать файл…')
-        choose_btn.connect('clicked', self.on_choose)
-        file_row.append(choose_btn)
-        controls.append(file_row)
-        tools = Gtk.Box(spacing=8)
-        for title, callback in [('Выровнять размер', self.on_normalize), ('В избранное', self.on_favorite), ('Избранное…', lambda *_: self.open_library('favorites'))]:
-            button = Gtk.Button(label=title)
-            button.connect('clicked', callback)
-            tools.append(button)
-        controls.append(tools)
+        editor.append(group)
+        controls = _column(12)
         scale_row = Gtk.Box(spacing=10)
-        scale_row.append(_label('Размер', ('heading',)))
+        scale_row.append(_label('Масштаб', ('heading',)))
         self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, core.MIN_SCALE, core.MAX_SCALE, 0.05)
         self.scale.set_digits(2)
         self.scale.set_round_digits(2)
@@ -321,51 +455,126 @@ class MainWindow(Adw.ApplicationWindow):
         self.default_size.connect('clicked', lambda *_: self.scale.set_value(1.0))
         scale_row.append(self.default_size)
         controls.append(scale_row)
-        controls.append(Gtk.Separator())
-        btn_row = Gtk.Box(spacing=12)
+        normalize = Gtk.Button(icon_name='zoom-fit-best-symbolic', tooltip_text='Убрать прозрачные поля')
+        normalize.connect('clicked', self.on_normalize)
+        scale_row.append(normalize)
+        editor.append(controls)
+
+        sources = Gtk.Box(spacing=4)
+        modes = Gtk.Box(valign=Gtk.Align.CENTER)
+        modes.add_css_class('studio-tabs')
+        self.file_tab = Gtk.ToggleButton(label='Источник', active=True)
+        self.catalog_tab = Gtk.ToggleButton(label='Каталог')
+        self.catalog_tab.set_group(self.file_tab)
+        self.variants_tab = Gtk.ToggleButton(label='Из наборов')
+        self.variants_tab.set_group(self.file_tab)
+        self._variants_generation = 0
+        modes.append(self.file_tab)
+        modes.append(self.catalog_tab)
+        modes.append(self.variants_tab)
+        sources.append(modes)
+        sources.append(Gtk.Box(hexpand=True))
+        self.borrow_btn = Gtk.Button(label='Из дока', tooltip_text='Взять иконку этого приложения из дока')
+        self.borrow_btn.connect('clicked', self._borrow_dock)
+        sources.append(self.borrow_btn)
+        favorite = Gtk.Button(icon_name='non-starred-symbolic', tooltip_text='Добавить в избранное')
+        favorite.add_css_class('flat')
+        favorite.connect('clicked', self.on_favorite)
+        sources.append(favorite)
+        editor.append(sources)
+        self.inputs = Gtk.Stack(vhomogeneous=False, hhomogeneous=False)
+        self.inputs.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.inputs.set_transition_duration(120)
+        for button in (self.file_tab, self.catalog_tab, self.variants_tab):
+            button.connect('toggled', self._change_source)
+        choices = _column(6)
+        self.variants_message = _label('', ('dim-label', 'caption'))
+        choices.append(self.variants_message)
+        self.variants_row = Gtk.Box(spacing=8)
+        row_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                        vscrollbar_policy=Gtk.PolicyType.NEVER)
+        row_scroll.set_child(self.variants_row)
+        choices.append(row_scroll)
+        self.inputs.add_named(choices, 'variants')
+        editor.append(self.inputs)
+        local = _column(8)
+        local.add_css_class('studio-source')
+        file_row = Gtk.Box(spacing=8)
+        self.icon_entry = Gtk.Entry(placeholder_text='Путь, ссылка или имя из темы', hexpand=True,
+                                    primary_icon_name='image-x-generic-symbolic')
+        self.icon_entry.connect('changed', self.on_icon_entry_changed)
+        file_row.append(self.icon_entry)
+        choose_btn = Gtk.Button()
+        choose_btn.set_child(Adw.ButtonContent(icon_name='document-open-symbolic', label='Открыть'))
+        choose_btn.connect('clicked', self.on_choose)
+        file_row.append(choose_btn)
+        local.append(file_row)
+        local.append(_label('Можно перетащить файл прямо на холст', ('dim-label', 'caption')))
+        self.inputs.add_named(local, 'local')
+        self.inputs.set_visible_child_name('local')
+        btn_row = Gtk.Box(spacing=12, margin_start=20, margin_end=20, margin_top=10, margin_bottom=10)
+        self.action_bar = btn_row
         self.status_label = _label('', ('dim-label',))
         self.status_label.set_hexpand(True)
         self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.status_label.set_max_width_chars(36)
         btn_row.append(self.status_label)
-        self.apply_btn = Gtk.Button(label='Применить', valign=Gtk.Align.CENTER)
+        self.apply_btn = Gtk.Button(label='Применить', valign=Gtk.Align.CENTER, width_request=180)
         self.apply_btn.add_css_class('suggested-action')
         self.apply_btn.add_css_class('pill')
         self.apply_btn.connect('clicked', self.on_apply)
         btn_row.append(self.apply_btn)
-        controls.append(btn_row)
-        group.append(controls)
-        editor.append(group)
-        dock_controls = Gtk.Box(spacing=8)
-        dock_controls.append(_label('Превью', ('heading',)))
-        self.dock_dark = Gtk.ToggleButton(label='Тёмный фон', active=True)
+        self.dock_dark = Gtk.ToggleButton(active=Adw.StyleManager.get_default().get_dark(),
+                                          tooltip_text='Переключить фон предпросмотра')
         self.dock_dark.connect('toggled', lambda *_: self._dock_preview())
-        dock_controls.append(self.dock_dark)
-        choose_dock = Gtk.Button(label='Состав…')
-        choose_dock.connect('clicked', lambda *_: self.open_library('preview'))
-        dock_controls.append(choose_dock)
+        options = Gtk.MenuButton(icon_name='sliders-horizontal-symbolic',
+                                 tooltip_text='Размер и состав предпросмотра')
+        if not Gtk.IconTheme.get_for_display(self.get_display()).has_icon(options.get_icon_name()):
+            options.set_icon_name('emblem-system-symbolic')
+        for action, edge in [(self.dock_dark, Gtk.Align.END), (options, Gtk.Align.START)]:
+            action.add_css_class('flat')
+            action.add_css_class('canvas-action')
+            action.set_halign(edge)
+            action.set_valign(Gtk.Align.START)
+            action.set_margin_top(10)
+            action.set_margin_start(10)
+            action.set_margin_end(10)
+            group.add_overlay(action)
+        popover = Gtk.Popover()
+        settings = _column(12, 8)
+        settings.append(_label('Размер предпросмотра', ('dim-label',)))
         self.dock_size = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 24, 72, 4)
         self.dock_size.set_value(48)
-        self.dock_size.set_hexpand(True)
+        self.dock_size.set_size_request(200, -1)
         self.dock_size.connect('value-changed', lambda *_: self._dock_preview())
-        dock_controls.append(self.dock_size)
-        editor.append(dock_controls)
-        self.dock_preview = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        settings.append(self.dock_size)
+        choose_dock = Gtk.Button(label='Выбрать соседние иконки…')
+        choose_dock.add_css_class('flat')
+        choose_dock.connect('clicked', lambda *_, p=popover: (p.popdown(), self.open_library('preview')))
+        settings.append(choose_dock)
+        popover.set_child(settings)
+        options.set_popover(popover)
+        self.dock_preview = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
         self.dock_preview.add_css_class('dock-preview')
-        editor.append(self.dock_preview)
+        dock_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                        vscrollbar_policy=Gtk.PolicyType.NEVER, margin_bottom=16,
+                                        margin_start=10, margin_end=10)
+        dock_scroll.set_child(self.dock_preview)
+        surface.append(dock_scroll)
 
         online = _column(10)
-        online.set_margin_top(6)
-        online.append(_label('Поиск иконок', ('title-3',)))
         online_row = Gtk.Box(spacing=8)
-        self.online_entry = Gtk.Entry(placeholder_text='Название приложения, например Telegram')
+        self.online_entry = Gtk.Entry(placeholder_text='Название приложения, например Telegram',
+                                      primary_icon_name='system-search-symbolic')
         self.online_entry.set_hexpand(True)
         self.online_entry.connect('activate', self.on_online_search)
         online_row.append(self.online_entry)
         self.online_btn = Gtk.Button(label='Найти')
+        self.online_btn.add_css_class('pill')
         self.online_btn.connect('clicked', self.on_online_search)
         online_row.append(self.online_btn)
         self.author_menu = Gtk.MenuButton(label='Авторы')
+        self.author_menu.set_child(Adw.ButtonContent(label='Авторы', icon_name='avatar-default-symbolic'))
         popover = Gtk.Popover()
         scroll = Gtk.ScrolledWindow(width_request=265, height_request=320)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -407,20 +616,139 @@ class MainWindow(Adw.ApplicationWindow):
             max_children_per_line=5, min_children_per_line=2,
             column_spacing=10, row_spacing=10)
         online.append(self.online_flow)
-        editor.append(online)
+        self.inputs.add_named(online, 'catalog')
         return editor
 
     # -- helpers ------------------------------------------------------------
+
+    @property
+    def _dock_chosen(self):
+        return self._neighbours.get(self.use_tray.get_active())
+
+    @_dock_chosen.setter
+    def _dock_chosen(self, value):
+        self._neighbours[self.use_tray.get_active()] = value
+
+    def _pins_changed(self, *_):
+        pins = studio.pins()
+        if pins != self._pins:
+            self._pins = pins
+            self._dock_preview()
+
+    def _borrow_dock(self, *_):
+        self.show_source()
+        value, scale = self._dock_source
+        self.icon_entry.set_text(value)
+        self.scale.set_value(scale)
+
+    def _change_source(self, button):
+        if not button.get_active():
+            return
+        self._variants_generation += 1
+        if button is self.variants_tab and self.selected:
+            self.inputs.set_visible_child_name('variants')
+            while child := self.variants_row.get_first_child():
+                self.variants_row.remove(child)
+            self.variants_message.set_text('Ищу варианты в сохранённых наборах…')
+            threading.Thread(target=self._variants_worker, daemon=True,
+                             args=(self._variants_generation, self.selected.app_id)).start()
+        elif button is self.catalog_tab:
+            self.inputs.set_visible_child_name('catalog')
+            self.online_entry.grab_focus()
+            self.online_entry.select_region(0, -1)
+        else:
+            self.inputs.set_visible_child_name('local')
+
+    def _variants_worker(self, generation, app_id):
+        # A collection can contain hundreds of megabytes of embedded artwork.
+        try:
+            choices = studio.variants(app_id)
+            message = 'Примерить иконку' if choices else 'В наборах пока нет иконок этого приложения'
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            choices, message = [], 'Не удалось прочитать наборы · ' + str(exc)
+        GLib.idle_add(self._variants_ready, generation, choices, message)
+
+    def _variants_ready(self, generation, choices, message):
+        if generation != self._variants_generation or not self.selected:
+            return False
+        self.variants_message.set_text(message)
+        for title, path, scale in choices:
+            item = Gtk.Button(tooltip_text=title)
+            item.add_css_class('icon-card')
+            item.set_child(icon_widget(path, 54))
+            item.connect('clicked', self._pick_variant, path, scale)
+            self.variants_row.append(item)
+        return False
+
+    def _pick_variant(self, item, path, scale):
+        for other in self.variants_row:
+            other.remove_css_class('picked')
+        item.add_css_class('picked')
+        self.variants_message.set_text(item.get_tooltip_text())
+        self.icon_entry.set_text(path)
+        self.scale.set_value(scale)
+        self.scrolled.get_vadjustment().set_value(0)
+
+    def show_source(self):
+        self.file_tab.set_active(True)
+        self.scrolled.get_vadjustment().set_value(0)
+
+    def _draw_palette(self, _area, cr, width, height):
+        colors = getattr(self, '_colors', [])
+        for i, value in enumerate(colors):
+            color = Gdk.RGBA()
+            color.parse(value)
+            x = height / 2 + i * (width - height) / max(1, len(colors) - 1)
+            cr.arc(x, height / 2, height / 2 - 1, 0, 6.284)
+            cr.set_source_rgb(color.red, color.green, color.blue)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.35, 0.35, 0.4, 0.35)
+            cr.set_line_width(1)
+            cr.stroke()
+
+    def _draw_dots(self, _area, cr, width, height):
+        if self.dock_dark.get_active():
+            cr.set_source_rgba(1, 1, 1, 0.105)
+        else:
+            cr.set_source_rgba(0.11, 0.11, 0.23, 0.12)
+        for x in range(width // 2 % 18, width, 18):
+            for y in range(height // 2 % 18, height, 18):
+                cr.arc(x, y, 0.92, 0, 6.284)
+                cr.fill()
+
+    def on_export(self, *_):
+        if self._source_frame is None or not self.selected:
+            return
+        try:
+            content = studio.render_png(self._source_frame, self.scale.get_value(), self.effect)
+        except (ValueError, OSError) as exc:
+            self.toast(str(exc))
+            return
+        def save(dialog, result):
+            try:
+                file = dialog.save_finish(result)
+                file.replace_contents(content, None, False, Gio.FileCreateFlags.NONE, None)
+            except GLib.Error as exc:
+                if not exc.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.toast('Не удалось сохранить PNG · ' + exc.message)
+            else:
+                self.toast('PNG сохранён')
+        chooser = Gtk.FileDialog(title='Экспортировать иконку',
+                                 initial_name=core._sanitize(self.selected.app_id) + '.png')
+        chooser.save(self, None, save)
 
     def toast(self, message):
         self.toast_overlay.add_toast(Adw.Toast.new(message))
 
     def _preview(self):
-        self._preview_timer = None
+        if self._preview_timer:
+            GLib.source_remove(self._preview_timer)
+            self._preview_timer = None
         value = self.icon_entry.get_text().strip()
         self._input = value
         self._valid = False
         self._preview_frame = None
+        self._source_frame = None
         self.icon_entry.set_tooltip_text(value)
         if value.startswith(('https://', 'http://')):
             cached = core.download_path(value)
@@ -445,7 +773,10 @@ class MainWindow(Adw.ApplicationWindow):
                 frame = core.icon_frame(value)
                 kind = Path(value).suffix[1:].upper() or 'Изображение'
                 status = f'{kind}  ·  {frame.width} × {frame.height} пикс.'
-                frame.thumbnail((PREVIEW_SIZE * 6, PREVIEW_SIZE * 6))
+                self._source_frame = frame
+                if max(frame.size) > PREVIEW_SIZE * 6:
+                    frame = frame.copy()
+                    frame.thumbnail((PREVIEW_SIZE * 6, PREVIEW_SIZE * 6))
                 self._preview_frame = frame
                 self._valid = True
             except (OSError, ValueError, ImportError) as exc:
@@ -458,7 +789,12 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def _update_apply(self):
-        self.apply_btn.set_sensitive(self._valid and not self._applying and not self._downloading)
+        allowed = self._valid and not self._applying and not self._downloading
+        unsupported = (self.use_tray.get_active() and self._tray_backend == 'sni'
+                       and getattr(self.selected, 'capability', '') not in ('', 'theme'))
+        self.apply_btn.set_sensitive(allowed and not unsupported)
+        self.apply_btn.set_tooltip_text('Этот трей поддерживает только превью' if unsupported else 'Ctrl+Enter')
+        self.export_btn.set_sensitive(allowed and self._source_frame is not None)
 
     def _set_busy(self, busy, status=None):
         self.spinner.set_visible(busy)
@@ -496,20 +832,116 @@ class MainWindow(Adw.ApplicationWindow):
             self._preview()
 
     def _stop_tray(self, *_):
+        self._variants_generation += 1
         if self._tray_stop:
             self._tray_stop.set()
             self._tray_stop = None
         return False
 
+    def _update_tray_status(self):
+        if not hasattr(self, 'tray_status_label'):
+            return
+        status = {}
+        try:
+            status = tray.status()
+        except Exception as exc:
+            text = 'Трей: ' + str(exc)
+            healthy = False
+            conflict = False
+        else:
+            backend = status.get('backend')
+            self._tray_backend = backend
+            conflict = bool(status.get('conflict'))
+            if conflict:
+                text = 'Трей: конфликт overlay'
+            elif backend == 'ryoku' and (status.get('stale') or not status.get('overlay_installed')):
+                text = 'Ryoku-трей требует ремонта'
+            elif status.get('supported'):
+                text = 'Трей подключён' if status.get('connected') else 'Нет связи с треем'
+            else:
+                text = 'Трей недоступен'
+            healthy = bool(status.get('supported') and status.get('connected')
+                           and not status.get('stale') and not conflict)
+        self.status_icon.set_from_icon_name('emblem-ok-symbolic' if healthy else 'dialog-warning-symbolic')
+        self.status_icon.remove_css_class('warning' if healthy else 'success')
+        self.status_icon.add_css_class('success' if healthy else 'warning')
+        self.tray_status_label.set_text(text)
+        self.tray_status_label.set_tooltip_text(status.get('error') or text)
+        self.repair_btn.set_visible(bool(status.get('supported')))
+        self.repair_btn.set_sensitive(not conflict)
+        if hasattr(self, 'use_tray') and (status.get('supported') or not self.use_tray.get_active()):
+            self.use_tray.set_sensitive(bool(status.get('supported')))
+
+    def on_repair_tray(self, *_):
+        self.repair_btn.set_sensitive(False)
+        self.tray_status_label.set_text('Чиню трей…')
+        threading.Thread(target=self._repair_worker, daemon=True).start()
+
+    def _repair_worker(self):
+        try:
+            changed = tray.heal()
+            error = ''
+        except Exception as exc:
+            changed = False
+            error = str(exc)
+        GLib.idle_add(self._repair_done, changed, error)
+
+    def _repair_done(self, changed, error):
+        self._update_tray_status()
+        self.refresh()
+        if error:
+            self.toast('Не удалось починить трей: ' + error)
+        else:
+            self.toast('Трей починен' if changed else 'Трей уже в порядке')
+        return False
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state):
+        if self._applying or self.get_visible_dialog():
+            return False
+        if not (state & Gdk.ModifierType.CONTROL_MASK):
+            return False
+        if keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.split.set_show_sidebar(True)
+            self.search.grab_focus()
+            self.search.select_region(0, -1)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.on_apply(None)
+            return True
+        if keyval in (Gdk.KEY_s, Gdk.KEY_S) and self.selected and self.export_btn.get_sensitive():
+            self.on_export()
+            return True
+        if keyval == Gdk.KEY_1:
+            self.dock_tab.set_active(True)
+            return True
+        if keyval == Gdk.KEY_2 and self.use_tray.get_sensitive():
+            self.use_tray.set_active(True)
+            return True
+        return False
+
+    def _on_icon_drop(self, _target, value, _x, _y):
+        files = value.get_files() if hasattr(value, 'get_files') else []
+        for file in files:
+            path = file.get_path()
+            if path:
+                self.show_source()
+                self.icon_entry.set_text(path)
+                self.toast('Иконка подхвачена: ' + Path(path).name)
+                return True
+        return False
+
     def _switch_target(self, button):
         self._stop_tray()
+        self._pending_tray = None
+        self._dock_cache.clear()
         self.query = ''
         self.search.set_text('')
         self.selected = None
         self._tray_apps = []
-        self._tray_status = 'Подключение к Ryoku…'
+        self._tray_status = 'Подключение к StatusNotifier…' if self._tray_backend == 'sni' else 'Подключение к трею…'
         self.app_heading.set_text('Значки трея' if button.get_active() else 'Приложения')
         if button.get_active():
+            self._desktops = {app.app_id.casefold(): app for app in core.list_apps()}
             stop = self._tray_stop = threading.Event()
             def deliver(items):
                 GLib.idle_add(self._update_tray, stop, items)
@@ -523,13 +955,16 @@ class MainWindow(Adw.ApplicationWindow):
             self._pending_tray = (stop, items)
             return False
         apps = tray.live_apps(items or [], core.load_config())
-        status = 'Трей пуст' if items is not None else 'Нет связи с Ryoku. Повторяем подключение…'
+        status = '' if apps else ('Трей пуст' if items is not None else 'Нет связи с треем. Повторяем подключение…')
         if apps == self._tray_apps and status == self._tray_status:
             return False
         previous = self.selected
         self._tray_apps, self._tray_status = apps, status
         self.refresh()
+        self._update_tray_status()
         # A status change must not discard a picked file, scale or online results.
+        if self.selected:
+            self._dock_preview()
         if (previous and self.selected and previous.app_id == self.selected.app_id
                 and previous != self.selected and not self.reset_btn.get_visible()):
             self._current = self.selected.icon
@@ -546,7 +981,11 @@ class MainWindow(Adw.ApplicationWindow):
         style = palette.settings(config)
         style['colors'] = palette.effective_colors(style['colors'], style['wallpaper'], self.wallpaper_accent)
         self.effect = style if style['tray' if in_tray else 'dock'] else None
-        self.palette_btn.set_label('Палитра · Вкл' if any(style[k] for k in palette.TARGETS) else 'Палитра')
+        self._colors = style['colors']
+        self.palette_mark.queue_draw()
+        enabled = [title for key, (title, _) in palette.TARGETS.items() if style[key]]
+        self.palette_btn.set_tooltip_text('Палитра · ' + (' / '.join(enabled) or 'Выключена'))
+        self._dock_cache.clear()
         if in_tray:
             config = core.tray_settings(config)
         apps = list(self._tray_apps) if in_tray else core.list_apps()
@@ -555,9 +994,16 @@ class MainWindow(Adw.ApplicationWindow):
         self.placeholder.set_description(self._tray_status if in_tray and not self.query else 'Ничего не найдено')
         q = self.query.strip().lower()
         if q:
-            apps = [a for a in apps if q in a.name.lower() or q in a.app_id.lower()]
-        apps.sort(key=lambda a: not core.config_value(config['overrides'], a.app_id))
+            apps = [a for a in apps if studio.matches(a, q)]
+        overrides = config.get('overrides', {})
+        custom_count = sum(1 for a in apps if core.config_value(overrides, a.app_id))
+        if self.custom_only.get_active():
+            apps = [a for a in apps if core.config_value(overrides, a.app_id)]
+            if not apps and not q:
+                self.placeholder.set_description('Своих иконок пока нет')
+        apps.sort(key=lambda a: not core.config_value(overrides, a.app_id))
         self.count_label.set_text(str(len(apps)))
+        self.custom_only.set_tooltip_text(f'Только свои · {custom_count}')
         self._refreshing = True
         try:
             while True:
@@ -574,16 +1020,21 @@ class MainWindow(Adw.ApplicationWindow):
                                margin_top=7, margin_bottom=7,
                                margin_start=10, margin_end=10)
                 custom = core.config_value(config['overrides'], app.app_id, '')
-                hbox.append(icon_widget(custom or app.icon, 36, self.effect if in_tray else None))
+                hbox.append(icon_widget(custom or app.icon, 34, self.effect))
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 vbox.set_hexpand(True)
                 vbox.set_valign(Gtk.Align.CENTER)
-                vbox.append(_label(app.name, ('heading',), ellipsize=True, max_chars=19))
-                vbox.append(_label(app.app_id, ('dim-label', 'caption'), ellipsize=True, max_chars=21))
+                vbox.append(_label(app.name, ('app-name',), ellipsize=True, max_chars=19))
+                vbox.append(_label(app.app_id, ('app-caption',), ellipsize=True, max_chars=21))
                 hbox.append(vbox)
-                if custom:
-                    badge = Gtk.Image(icon_name='object-select-symbolic', tooltip_text='Своя иконка')
-                    badge.add_css_class('custom-mark')
+                capability = getattr(app, 'capability', '')
+                if in_tray and self._tray_backend == 'sni' and capability not in ('', 'theme'):
+                    badge = _label('только превью', ('warn-badge',), xalign=0.5)
+                    badge.set_valign(Gtk.Align.CENTER)
+                    badge.set_tooltip_text('Хост трея не даёт заменить эту иконку снаружи')
+                    hbox.append(badge)
+                elif custom:
+                    badge = _label('своя', ('custom-badge',), xalign=0.5)
                     badge.set_valign(Gtk.Align.CENTER)
                     hbox.append(badge)
                 row.set_child(hbox)
@@ -622,6 +1073,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.selected = row.app
         if self._refreshing:
             return
+        if self.split.get_collapsed():
+            self.split.set_show_sidebar(False)
         self.scrolled.get_vadjustment().set_value(0)
         self._load_selected()
 
@@ -631,6 +1084,8 @@ class MainWindow(Adw.ApplicationWindow):
             return
         config = core.load_config()
         custom = core.config_value(config['overrides'], app.app_id, '')
+        if self.variants_tab.get_active():
+            self.show_source()
         self.name_label.set_text(app.name)
         self.id_label.set_text(app.app_id)
         self._online_generation += 1
@@ -641,12 +1096,20 @@ class MainWindow(Adw.ApplicationWindow):
             GLib.source_remove(self._preview_timer)
             self._preview_timer = None
         in_tray = self.use_tray.get_active()
+        self.borrow_btn.set_visible(False)
         if in_tray:
+            dock_app = self._desktops.get(app.app_id.casefold())
+            if dock_app and dock_app.icon:
+                source = core.source_for(config, dock_app.app_id) or dock_app.icon
+                self._dock_source = source, core.config_value(config['scales'], dock_app.app_id, 2.0
+                    if not core.config_value(config['overrides'], dock_app.app_id) else 1.0)
+                self.borrow_btn.set_visible(True)
             config = core.tray_settings(config)
-            custom = config['overrides'].get(app.app_id, '')
+            custom = core.config_value(config['overrides'], app.app_id)
         self.apply_btn.set_label('Применить для трея' if in_tray else 'Применить для дока')
         self.reset_btn.set_visible(bool(custom))
         self._current = custom or app.icon
+        self._dock_cache.clear()
         _show_icon(self.current_image, self._current, self.effect)
         source = core.source_for(config, app.app_id)
         value = source or self._current
@@ -678,7 +1141,11 @@ class MainWindow(Adw.ApplicationWindow):
             self._valid = False
             self._update_apply()
             entry.set_tooltip_text(entry.get_text())
-            self._preview_timer = GLib.timeout_add(100, self._preview)
+            self._preview_timer = GLib.timeout_add(100, self._delayed_preview)
+
+    def _delayed_preview(self):
+        self._preview_timer = None
+        return self._preview()
 
     def on_scale_changed(self, scale):
         factor = scale.get_value()
@@ -689,28 +1156,43 @@ class MainWindow(Adw.ApplicationWindow):
             frame = core.scaled_canvas(self._preview_frame, factor, side)
             _show_frame(self.hero_image, frame, self.effect)
 
-        self._dock_preview()
+        if not self._loading:
+            self._dock_preview()
 
     def _dock_preview(self):
-        if not hasattr(self, 'dock_preview') or not self.selected:
+        if not hasattr(self, 'dock_preview') or not self.selected or self._loading:
             return
-        while self.dock_preview.get_first_child():
-            self.dock_preview.remove(self.dock_preview.get_first_child())
-        self.dock_preview.remove_css_class('dock-light' if self.dock_dark.get_active() else 'dock-dark')
-        self.dock_preview.add_css_class('dock-dark' if self.dock_dark.get_active() else 'dock-light')
+        dark = self.dock_dark.get_active()
+        self.dock_dark.set_icon_name('weather-clear-symbolic' if dark else 'weather-clear-night-symbolic')
+        for widget, prefix in [(self.canvas, 'canvas-'), (self.dock_preview, 'dock-')]:
+            widget.remove_css_class(prefix + ('light' if dark else 'dark'))
+            widget.add_css_class(prefix + ('dark' if dark else 'light'))
+        self.dots.queue_draw()
         size = int(self.dock_size.get_value())
-        apps = getattr(self, '_dock_candidates', [])
-        chosen = getattr(self, '_dock_chosen', None)
-        others = [a for a in apps if a.app_id != self.selected.app_id and (chosen is None or a.app_id in chosen)][:6]
-        others.insert(min(2, len(others)), self.selected)
-        config = core.load_config()
-        scope = core.tray_settings(config) if self.use_tray.get_active() else config
-        for app in others:
-            image = icon_widget(scope['overrides'].get(app.app_id, app.icon), size, self.effect)
-            image.set_tooltip_text(app.name)
-            if app.app_id == self.selected.app_id and self._preview_frame is not None:
-                _show_frame(image, core.scaled_canvas(self._preview_frame, self.scale.get_value(), size * 2), self.effect)
-            self.dock_preview.append(image)
+        in_tray = self.use_tray.get_active()
+        apps = studio.neighbours(self._dock_candidates, self.selected, chosen=self._dock_chosen,
+                                 pins=[] if in_tray else self._pins)
+        signature = (size, in_tray, self.selected.app_id, tuple(a.app_id for a in apps))
+        if self._dock_cache.get('signature') != signature:
+            while child := self.dock_preview.get_first_child():
+                self.dock_preview.remove(child)
+            config = core.load_config()
+            scope = core.tray_settings(config) if in_tray else config
+            self._dock_cache = {'signature': signature}
+            for app in apps:
+                icon = core.config_value(scope['overrides'], app.app_id, app.icon)
+                image = icon_widget(icon, size, self.effect)
+                image.set_tooltip_text(app.name)
+                if app.app_id == self.selected.app_id:
+                    self._dock_cache['selected'] = image
+                    image.add_css_class('active-sample')
+                self.dock_preview.append(image)
+        selected = self._dock_cache['selected']
+        if self._preview_frame is not None:
+            frame = core.scaled_canvas(self._preview_frame, self.scale.get_value(), size * 2)
+            _show_frame(selected, frame, self.effect)
+        else:
+            _show_icon(selected, self._current, self.effect)
 
     def open_library(self, page):
         from .library_dialog import LibraryDialog
@@ -755,6 +1237,7 @@ class MainWindow(Adw.ApplicationWindow):
         scale = self.scale.get_value()
         aliases = tray.aliases(app_id, self.selected.name) if self.use_tray.get_active() else []
         self._applying = True
+        self.custom_only.set_sensitive(False)
         self.tabs.set_sensitive(False)
         self.palette_btn.set_sensitive(False)
         self.search.set_sensitive(False)
@@ -768,10 +1251,11 @@ class MainWindow(Adw.ApplicationWindow):
     def _apply_worker(self, app_id, value, scale, aliases):
         try:
             if aliases:
-                tray.install()
                 core.set_tray(app_id, value, scale, aliases)
+                tray.install()
             else:
                 core.set_override(app_id, value, scale)
+                palette.ensure_dock()
             error = ''
         except Exception as exc:
             error = str(exc)
@@ -782,6 +1266,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self._pending_tray:
             GLib.idle_add(self._update_tray, *self._pending_tray)
             self._pending_tray = None
+        self.custom_only.set_sensitive(True)
         self.tabs.set_sensitive(True)
         self.palette_btn.set_sensitive(True)
         self.search.set_sensitive(True)
@@ -802,6 +1287,7 @@ class MainWindow(Adw.ApplicationWindow):
         _show_icon(self.current_image, self._current, self.effect)
         self.reset_btn.set_visible(True)
         self._preview()
+        self._update_tray_status()
         self.toast('Иконка применена')
         return False
 
@@ -817,6 +1303,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
         path = chosen.get_path()
         if path:
+            self.show_source()
             self.icon_entry.set_text(path)
 
     def on_palette(self, _btn):
@@ -829,6 +1316,14 @@ class MainWindow(Adw.ApplicationWindow):
             return
         if self.use_tray.get_active():
             core.reset_tray(self.selected.app_id)
+            try:
+                tray.install()
+            except Exception as exc:
+                self.toast('Иконка сброшена, трей требует ремонта: ' + str(exc))
+                self.refresh()
+                self._load_selected()
+                self._update_tray_status()
+                return
         else:
             core.reset_override(self.selected.app_id)
         self.toast('Иконка сброшена')
@@ -849,7 +1344,12 @@ class MainWindow(Adw.ApplicationWindow):
         if response != 'reset':
             return
         core.reset_all()
-        self.toast('Все иконки сброшены')
+        try:
+            tray.install()
+        except Exception as exc:
+            self.toast('Иконки сброшены, трей требует ремонта: ' + str(exc))
+        else:
+            self.toast('Все иконки сброшены')
         self.refresh()
         if self.selected:
             self._load_selected()
@@ -950,7 +1450,7 @@ class MainWindow(Adw.ApplicationWindow):
         for provider in [''] + present:
             label = 'Все' if not provider else providers.PROVIDER_LABELS.get(provider, provider)
             chip = Gtk.ToggleButton(label=label)
-            chip.add_css_class('pill')
+            chip.add_css_class('chip')
             if group is None:
                 group = chip
             else:
@@ -1033,6 +1533,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.toast('Ошибка загрузки: ' + hit.title)
             return False
         self._picked_path = path
+        self.show_source()
         self.icon_entry.set_text(path)
         self.scrolled.get_vadjustment().set_value(0)
         self.online_status.set_text(f'Выбрано: {hit.title}')
